@@ -2,6 +2,7 @@
 # Makefile tools and build mode
 # =============================================================================
 CC := gcc
+KDIR ?= /lib/modules/$(shell uname -r)/build
 MPICC ?= mpicc
 MPIRUN ?= mpirun
 MODE ?= debug
@@ -325,3 +326,22 @@ $(OUT_DIR)/distributed: $(DISTRIBUTED_OBJS)
 .PHONY: json-demo
 json-demo: client-build
 	@"$(CLIENT_OUT)" --json-demo
+
+# Separate kernel build: no POSIX/MPI flags or automatic privileged operations.
+.PHONY: screen-kernel-build screen-kernel-info
+screen-kernel-build:
+	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel/esp_screen" MO="$(CURDIR)/$(BUILD_DIR)/esp-screen-kernel" modules
+
+screen-kernel-info:
+	@mkdir -p "$(OUT_DIR)"
+	$(CC) $(CFLAGS) tools/esp_screen_info.c -o "$(OUT_DIR)/esp-screen-info"
+
+# Software-only tests compile the same protocol engine linked into the module.
+.PHONY: screen-protocol-test
+screen-protocol-test:
+	@mkdir -p "$(BUILD_DIR)/tests"
+	$(CC) $(CFLAGS) -Ikernel/esp_screen -fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/esp_screen_protocol_test.c kernel/esp_screen/protocol.c \
+		src/common/protocol/protocol_misc.c src/common/conversion.c \
+		-o "$(BUILD_DIR)/tests/esp-screen-protocol-test"
+	"$(BUILD_DIR)/tests/esp-screen-protocol-test"
