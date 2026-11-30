@@ -83,7 +83,7 @@ typedef struct {
     uint8_t column;
 } cursor_t;
 
-/* Estructura para representar un dispositovo I2C del HD44780U */
+/* Estructura para representar un dispositivo I2C del HD44780U */
 typedef struct {
     uint8_t rows;
     uint8_t columns;

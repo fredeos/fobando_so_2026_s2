@@ -35,6 +35,7 @@
 #include "timing/timing.h"   // temporizador ESP
 
 #include "controllers/hd44780u.h" // controlador de pantalla LCD
+#include "controllers/st7735s.h"  // controlador de pantalla OLED
 
 // + Librerias
 #include "freertos/FreeRTOS.h" // FreeRTOS
@@ -70,7 +71,7 @@
 #define SS   5  // VSPI
 
 #define RST  16 // reset
-#define DC   17 // control
+#define DC   17 // data/command selection
 
 // =================================================================================
 // Constantes
@@ -88,18 +89,29 @@
 #define ACCEPT_CRITERIA  1u
 
 // + Restricciones de tiempo
-#define DEBOUNCE_MS 100u  // 100 ms
+#define DEBOUNCE_MS 250u  // 250 ms
 #define TIMEOUT_MS  1000u // 1000 ms (1s)
 
 // + Dispositivos I2C
 #define LCD_I2C_ADDRESS   0x27u // direccion del dispositivo
 #define LCD_I2C_ADDR_LEN  I2C_ADDR_BIT_LEN_7 // longitud de direccion
-#define I2C_CLOCK_SPEED   100000u   // frecuencia de reloj (100kHz)
-#define I2C_MASTER_NUM    I2C_NUM_0 // puerto 0
+#define I2C_CLOCK_SPEED   100u * 1000u // frecuencia de reloj (100kHz)
+#define I2C_MASTER_NUM    I2C_NUM_0    // puerto 0
 
 // + Dispositivos SPI
-#define SPI_HOST SPI2_HOST // spi host 2
-#define SPI_CLOCK_SPEED 1000000u // frecuencia de reloj (1MHz)
+#define SPI_HOST SPI2_HOST // SPI host 2
+#define SPI_CLOCK_SPEED 10u * 1000u * 1000u // frecuencia de reloj (10MHz)
+
+// + Configuracion de pantalla
+#define TFT_RGB_MODE PIXEL_RGB565 /* configuracion de color*/
+
+#define TFT_WIDTH  128u /* ancho */
+#define TFT_HEIGHT 160u /* alto */
+
+#define TFT_WSTART 0u /* borde derecho */
+#define TFT_HSTART 0u /* borde inferior */
+#define TFT_WEND   (TFT_WSTART + TFT_WIDTH  - 1u)  /* borde izquierdo */
+#define TFT_HEND   (TFT_HSTART + TFT_HEIGHT - 1u)  /* borde superior */ 
 
 // =================================================================================
 // Scope global
@@ -137,7 +149,7 @@ hd44780u_t lcd;
 i2c_dev_configs_t dev_configs;
 
 // + Objeto de SPI OLED
-spi_device_handle_t spi_handle;
+st7735s_t oled;
 spi_device_configs_t spi_configs;
 
 // + Objetos de comunicacion
@@ -165,6 +177,9 @@ char output[MESSAGE_LENGTH] = { 0 };
 // [Campos JSON recibidos]
 uint8_t action = 0u;
 char command[24] = { 0 };
+
+// + Buffer de imagen
+uint8_t image[TFT_WIDTH*TFT_HEIGHT*3] = { 0 };
 
 // =================================================================================
 // Definiciones
@@ -257,7 +272,7 @@ static char* get_key_action(int button){
 static void protocol_task(void *arg){
     // << Variables locales del task >>
     uint64_t local_last = get_time_ms();
-    bool resync = false;    // bandera de sincronizacion
+    bool resync = false;     // bandera de sincronizacion
     // << Loop de protocolo >>
     int state  = 0;  // estado de FSM
     while (1){
@@ -368,13 +383,16 @@ void setup(void){
     board_gpio_init(BTN3, GPIO_INPUT);  // confirmar
     // + Pines de I2C
     board_gpio_init(OE, GPIO_OUTPUT);   // confirmar
+    // + Pines de SPI
+    board_gpio_init(DC, GPIO_OUTPUT);   // data/command
+    board_gpio_init(RST, GPIO_OUTPUT);  // reset
     // -------------------------------------------------
     // Configuracion de interfaces y controladores
     // -------------------------------------------------
     // + Perifericos I2C
     lcd = (hd44780u_t){
-        .rows = 0,
-        .columns = 0,
+        .rows = 4,
+        .columns = 20,
         .cursor = {.row = 0, .column = 0}
     };
     bus_configs = (i2c_bus_configs_t){
@@ -389,6 +407,13 @@ void setup(void){
     };
     SETUP ( i2c_master_setup(&bus_handle, bus_configs, &lcd.handle, &dev_configs, 1) != I2C_OK );
     // + Perifericos SPI
+    oled = (st7735s_t){
+        .gpio_dc  = DC,
+        .gpio_rst = RST,
+        .pixel_mode = TFT_RGB_MODE,
+        .width  = {.start = TFT_WSTART, .end = TFT_WEND},
+        .height = {.start = TFT_HSTART, .end = TFT_HEND},
+    };
     spi_configs = (spi_device_configs_t){
         .host_id = SPI_HOST,
         .gpio_mosi = MOSI,
@@ -400,7 +425,7 @@ void setup(void){
         .transfer_size = 64,
         .queue_size = 1
     };
-    SETUP ( spi_device_setup(&spi_handle, spi_configs) != SPI_OK );
+    SETUP ( spi_device_setup(&oled.handle, spi_configs) != SPI_OK );
     // + Interfaz serial UART
     uart_config = (esp32_uart_configs_t){
         .port_num = UART_PORT,
@@ -445,15 +470,30 @@ void setup(void){
     board_gpio_write(LED3, GPIO_LOW);
     // + Estimulo para habilitar control I2C
     board_gpio_write(OE, GPIO_HIGH);
+    // + Estimulo para controlar dispositivo SPI
+    board_gpio_write(RST, GPIO_HIGH);
+    board_gpio_write(DC, GPIO_HIGH);
     // -------------------------------------------------
     // Configuracion de tareas
     // -------------------------------------------------
-    // + Gestion de protocolo
-    xTaskCreate(protocol_task, "protocol_task", 1024, NULL, 2, NULL);
-    // + Gestion de I2C
+    // + Inicializar pantalla LCD (HD44780U)
     hd44780u_init(&lcd);
-    hd44780u_write(&lcd, "Hello");
-    // + Gestion de SPI
+    // + Inicializar y limpiar pantalla OLED (ST7735S)
+    /* Configurar mensaje en LCD */
+    lcd.cursor.row = 0; lcd.cursor.column = 0;
+    hd44780u_write(&lcd, "Configurando...");
+    /* Inicializar pantalla OLED */
+    st7735s_init(&oled);
+    memset(image, 0xFFu, sizeof(image)); // limpiar pantalla
+    st7735s_draw(&oled, image, sizeof(image));
+    /* Configurar otro mensaje en LCD */
+    // + Gestion de I2C
+    hd44780u_clear(&lcd);
+    lcd.cursor.row = 2; lcd.cursor.column = 0;
+    hd44780u_write(&lcd, "Escuchando...");
+    // + Inicializar tarea de protocolo
+    /* Una vez inicializados ambos dispositivos */
+    xTaskCreate(protocol_task, "protocol_task", 1024, NULL, 2, NULL);
 }
 
 // Arduino-style loop function

@@ -16,7 +16,7 @@
 // =================================================================================
 
 /* Mapear la direccion de memoria a la que corresponde un par <fila,columna>*/
-uint8_t map_address(uint8_t row, uint8_t column, uint8_t row_limit, uint8_t column_limit){
+static uint8_t map_address(uint8_t row, uint8_t column, uint8_t row_limit, uint8_t column_limit){
     uint8_t base_addr = 0x00u;
     // Truncar fila y columna
     uint8_t trow = row;
@@ -49,13 +49,13 @@ uint8_t map_address(uint8_t row, uint8_t column, uint8_t row_limit, uint8_t colu
 }
 
 /* Obtener los nibbles altos y bajos de un byte */
-void get_nibbles(uint8_t value, uint8_t* upper, uint8_t* lower){
+static void get_nibbles(uint8_t value, uint8_t* upper, uint8_t* lower){
     if (upper != NULL) *upper = value >> 4;
     if (lower != NULL) *lower = value & 0x0Fu;
 }
 
 /* Enviar 2 pulsos de transferencia de nibble */
-void send_nibble(i2c_master_dev_handle_t* i2c_device, uint8_t nibble, uint8_t rs){
+static void send_nibble(i2c_master_dev_handle_t* i2c_device, uint8_t nibble, uint8_t rs){
     uint8_t output = 0x00u;
 
     output = BUILD(nibble, 0x01u, 0x01u, 0x00u, rs); // E = 1
@@ -66,7 +66,7 @@ void send_nibble(i2c_master_dev_handle_t* i2c_device, uint8_t nibble, uint8_t rs
 }
 
 /* Enviar 1 byte al dispositivo */
-void send_byte(i2c_master_dev_handle_t* i2c_device, uint8_t byte, uint8_t rs){
+static void send_byte(i2c_master_dev_handle_t* i2c_device, uint8_t byte, uint8_t rs){
     uint8_t upper, lower;
     get_nibbles(byte, &upper, &lower);
 
@@ -75,12 +75,12 @@ void send_byte(i2c_master_dev_handle_t* i2c_device, uint8_t byte, uint8_t rs){
 }
 
 /* Enviar commando al dispositivo */
-void send_command(i2c_master_dev_handle_t* i2c_device, uint8_t command){
+static void send_command(i2c_master_dev_handle_t* i2c_device, uint8_t command){
     send_byte(i2c_device, command, 0x00u);
 }
 
 /* Enviar datos al dispositivo*/
-void send_data(i2c_master_dev_handle_t* i2c_device, uint8_t data){
+static void send_data(i2c_master_dev_handle_t* i2c_device, uint8_t data){
     send_byte(i2c_device, data, 0x01u);
 }
 
@@ -162,7 +162,7 @@ int hd44780u_clear(hd44780u_t* device){
     if (device == NULL)
         return -1;
     // << Secuencia de comandos >>
-    uint8_t command = 0x0C;
+    uint8_t command = 0x01;
     send_command(&device->handle, command);
     vTaskDelay(pdMS_TO_TICKS(5));
     // << Retorno >>

@@ -19,6 +19,7 @@ idf_component_register(
         "peripherals/i2c.c"
         "peripherals/spi.c"
         "controllers/hd44780u.c"
+        "controllers/st7735s.c"
         # Third party
         "${THIRD_PARTY}/coreJSON/core_json.c"
         
