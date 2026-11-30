@@ -26,18 +26,23 @@ typedef enum {
     SCREEN_DRIVER_INVALID_ARGUMENT = -2,
     SCREEN_DRIVER_NOT_INITIALIZED = -3,
     SCREEN_DRIVER_PROTOCOL_ERROR = -4,
-    SCREEN_DRIVER_DEVICE_REJECTED = -5
+    SCREEN_DRIVER_DEVICE_REJECTED = -5,
+    SCREEN_DRIVER_TIMEOUT = -6,
+    SCREEN_DRIVER_INVALID_STATE = -7
 } screen_driver_status_t;
 
 /*
- * Estado privado del driver POSIX. El usuario reserva esta estructura y la
- * inicializa con screen_driver_open(); no debe modificar sus campos mientras
- * la conexión está activa.
+ * Estado de la biblioteca de transporte. El usuario reserva esta estructura y la
+ * inicializa con screen_driver_open() u open_kernel(); debe comenzar en cero y
+ * no modificar sus campos mientras la conexión está activa. Recompilar todos
+ * los consumidores si cambia esta estructura pública.
  */
 typedef struct {
     int serial_fd;
     uint32_t next_message_id;
     uint8_t initialized;
+    uint8_t kernel_backend;
+    uint8_t needs_reopen;
 } screen_driver_t;
 
 /*
@@ -58,12 +63,39 @@ screen_driver_status_t screen_driver_open(screen_driver_t *driver,
                                           const char *serial_device,
                                           unsigned int baudrate);
 
+/* Production path: open our character device, verify ABI/capabilities and use
+ * kernel SEND/RECEIVE ioctls. No fallback to TTY or POSIX framing.
+ * Contexts must start zero-initialized. Calls on one context must be serialized.
+ */
+screen_driver_status_t screen_driver_open_kernel(screen_driver_t *driver,
+                                                 const char *device,
+                                                 unsigned int baudrate);
+
+/* Receive the next application payload, not a wire frame. capacity must be at
+ * least 512 so a consumed message cannot be truncated. Timeout: 1..5000 ms.
+ * A failed image transfer requires close/open; no automatic replay of chunks.
+ */
+screen_driver_status_t screen_driver_receive_message(screen_driver_t *driver,
+    uint8_t *data, size_t capacity, size_t *read_size, unsigned int timeout_ms);
+
+/* Extended firmware commands. response_capacity >= 512. data_json is a JSON
+ * object; commands: clear, status, lcd, configure, events. Response validation
+ * checks ID, type, command and data.status. Caller serializes the context.
+ */
+screen_driver_status_t screen_driver_command(screen_driver_t *driver,
+    const char *command, const char *data_json, uint8_t *response,
+    size_t response_capacity, size_t *response_size);
+/* Poll queued buttons without unsolicited UART traffic. OK with read_size=0
+ * means no event; otherwise returns the unwrapped event JSON object. */
+screen_driver_status_t screen_driver_poll_event(screen_driver_t *driver,
+    uint8_t *event, size_t capacity, size_t *read_size);
+
 /*
  * Envía una imagen RAW contigua de 128x160. `pixels` no contiene cabecera ni
  * padding; `size` debe ser width*height*channels. Se aceptan 1 canal (GRAY8)
- * o 3 canales (BGR888). La función calcula los chunks, construye los mensajes
- * de aplicación, los encapsula en el protocolo binario y espera la respuesta
- * final del ESP32. No dibuja ni transforma la imagen.
+ * o 3 canales (BGR888). Calcula chunks y JSON; el backend kernel delega tramas
+ * y ACK al módulo, y el backend POSIX conserva sus FSM en espacio de usuario.
+ * Espera la respuesta final del ESP32. No dibuja ni transforma la imagen.
  */
 screen_driver_status_t screen_driver_send_image(screen_driver_t *driver,
                                                const uint8_t *pixels,

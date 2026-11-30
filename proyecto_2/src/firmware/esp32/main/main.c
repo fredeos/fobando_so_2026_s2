@@ -1,504 +1,167 @@
-// =================================================================================
-// Informacion relevante de la implementacion
-// =================================================================================
+/* Unified image/LCD/button application. The old LED-only receive demo remains
+ * selectable with SCREEN_COMM_DEMO=ON and has a separate build directory. */
+#include "screen_app.h"
+#include "screen_board.h"
+#include "common/protocol.h"
+#include "common/screen_link_config.h"
+#include "serial/esp32.h"
+#include "serial/serial.h"
+#include "driver/uart.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
 
-/* Sobre el controlador de pantalla OLED (128x160): ST7735S
- *
- *
- *
-*/
-
-/* Sobre el controlador de pantalla LCD (20x4): HD44780U + PCF8574
- *
- *
- *
-*/
-
-// =================================================================================
-// Drivers, librerias y modulos
-// =================================================================================
-
-// + Drivers
-#include "driver/uart.h" // UART driver
-#include "gpio/gpio.h"   // GPIO driver
-
-#include "serial/esp32.h"    // interfaz UART
-#include "serial/serial.h"   // interfaz serial
-
-// + Librerias de C
-#include <stdbool.h>
-#include <stdint.h>
-#include <stddef.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 
-// + Modulos
-#include "common/protocol.h" // protocolo CRC-16
-#include "common/json.h"     // JSON parser & serializer
+static esp32_uart_t uart;
+static struct fw_screen_app app;
+static QueueHandle_t button_queue;
+static portMUX_TYPE drop_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t button_drops;
 
-#include "timing/timing.h"   // temporizador ESP
+static uint64_t now_ms(void) {
+    return (uint64_t)esp_timer_get_time() / 1000u;
+}
 
-// + Librerias
-#include "freertos/FreeRTOS.h" // FreeRTOS
-#include "freertos/task.h"     // tasks/tareas FreeRTOS
-#include "freertos/semphr.h"
+static void button_task(void *unused) {
+    (void)unused;
+    struct fw_button buttons[4] = {0};
+    for (;;) {
+        uint64_t now = now_ms();
+        for (uint8_t i = 0; i < 4; ++i) {
+            if (fw_button_sample(&buttons[i], screen_board_button_pressed(i), now) &&
+                xQueueSend(button_queue, &i, 0) != pdTRUE) {
+                portENTER_CRITICAL(&drop_lock);
+                if (button_drops != UINT32_MAX) ++button_drops;
+                portEXIT_CRITICAL(&drop_lock);
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(10) + 1);
+    }
+}
 
-// =================================================================================
-// Configuracion de pines
-// =================================================================================
+static void collect_buttons(void) {
+    uint8_t action;
+    while (xQueueReceive(button_queue, &action, 0) == pdTRUE) {
+        fw_screen_button(&app, action);
+        if (action == 0 && app.ops.lcd_ready && app.ops.lcd)
+            app.ops.lcd(app.ops.context, 2, app.select_filter ?
+                "Seleccion: filtro" : "Seleccion: imagen");
+    }
+    portENTER_CRITICAL(&drop_lock);
+    uint32_t dropped = button_drops;
+    button_drops = 0;
+    portEXIT_CRITICAL(&drop_lock);
+    fw_screen_note_dropped(&app, dropped);
+}
 
-// + LEDs
-#define LED0 33 // protocol 0 (RX)
-#define LED1 26 // protocol 1 (TX)
-#define LED2 14 // debug 0
-#define LED3 13 // debug 1
-
-// + Botones
-/* NOTA: en ESP32 los botones manejan logica invertida/negada */
-#define BTN0 32 // alternar
-#define BTN1 25 // anterior
-#define BTN2 27 // siguiente
-#define BTN3 12 // confirmar
-
-// + I2C pantalla LCD
-#define SDA 21 // I2C wire
-#define SCL 22 // I2C wire
-#define OE  4  // habilitar
-
-// + SPI pantalla OLED
-#define SCK  18 // VPSI
-#define MOSI 23 // VSPI
-#define MISO 19 // VSPI
-#define SS   5  // VSPI
-
-#define RST  16 // reset
-#define DC   17 // control
-
-// =================================================================================
-// Constantes
-// =================================================================================
-
-// + Buffers
-#define PROTOCOL_BUFFER PROTOCOL_FRAME_BYTES 
-#define MESSAGE_LENGTH  128u
-#define QUEUE_SIZE      5u
-
-// + Puerto UART
-#define UART_PORT UART_NUM_0
-
-// + Criterios de aceptacion (protocolo)
-#define ACCEPT_CRITERIA  1u
-
-// + Restricciones de tiempo
-#define DEBOUNCE_MS 100u  // 100 ms
-#define TIMEOUT_MS  1000u // 1000 ms (1s)
-
-// =================================================================================
-// Scope global
-// =================================================================================
-
-// + Setup de dispositivos
-bool SETUP_FAILURE = false;
-
-// + Temporizadores
-uint64_t last, start;
-
-// + Inputs de botones
-gpio_level_t btn_in[4] = { 0 };
-bool buttons [4] = { 0 };
-
-// + Objeto de UART serial
-esp32_uart_t uart;
-esp32_uart_configs_t uart_config;
-
-// + Objetos del protocolo
-// [TX:output]
-protocol_frame_t tx_frame;
-protocol_tx_t tx;
-serial_packet_t tx_packet;
-// [RX:input]
-protocol_frame_t rx_frame;
-protocol_rx_t rx;
-serial_packet_t rx_packet;
-
-// + Objetos de comunicacion
-
-/* Cola de mensajes para protocolo */
-typedef struct {
-    SemaphoreHandle_t mutex; // primitiva de sincronizacion
-    char messages[QUEUE_SIZE][MESSAGE_LENGTH];  // mensajes
-    uint8_t priority[QUEUE_SIZE];                // prioridad
-    int16_t last;   // ultimo revisado
-    bool available; // mensajes disponibles
-} queue_t;
-
-queue_t in;  // cola de mensajes recibidos
-queue_t out; // cola de mensajes por enviar
-
-// + Mensajes genericos
-char* unknown_msg = "ESP32 didn't understand message";
-char* pong = "PONG from ESP32";
-
-// + Buffers de loop()
-// [Mensajes JSON]
-char input [MESSAGE_LENGTH] = { 0 };
-char output[MESSAGE_LENGTH] = { 0 };
-// [Campos JSON recibidos]
-uint8_t action = 0u;
-char command[24] = { 0 };
-
-// =================================================================================
-// Definiciones
-// =================================================================================
-
-// + Helper para setup
-#define SETUP(operation) do {\
-    SETUP_FAILURE = (operation); \
-    if (SETUP_FAILURE) return; \
-} while (0)
-
-// =================================================================================
-// Funciones auxiliares
-// =================================================================================
-
-/* Agregar elemento a la cola */
-static int append(const void* src, size_t length, uint8_t priority, queue_t* queue){
-    // Negar peticiones con valores nulos o largos mayores al
-    if (src == NULL || queue == NULL || length > MESSAGE_LENGTH) 
+static int send_response(const char *json) {
+    protocol_frame_t frame = {0};
+    protocol_tx_t tx = {0};
+    serial_packet_t packet = {0};
+    size_t length = strlen(json);
+    if (!length || length > PROTOCOL_PAYLOAD_BYTES) return -1;
+    frame.length = (uint32_t)length;
+    frame.relevance = 1;
+    memcpy(frame.payload, json, length);
+    if (protocol_tx_init(&tx, &packet) != PROTOCOL_OK ||
+        protocol_set_frame_to_buffer(&frame, tx.buffer, sizeof(tx.buffer)) != PROTOCOL_OK)
         return -1;
-    // Negar peticiones si la cola esta llena
-    if (queue->last == QUEUE_SIZE-1)
-        return 1;
-
-    while (xSemaphoreTake(queue->mutex, 100) != pdTRUE); // blockear hasta recibir control
-
-    int16_t last = queue->last + 1;
-
-    memcpy(queue->messages[last], src, length);
-    queue->priority[last] = priority;
-
-    queue->last = last;
-    queue->available = (queue->last >= 0);
-
-    xSemaphoreGive(queue->mutex); // devolver control
-    return 0;
-}
-
-/* Consumir elemento de la cola */
-static int consume(void* dst, size_t length, uint8_t* priority, queue_t* queue){
-    // Negar peticiones con valores nulos o buffers de menor capacidad al requerido
-    if (queue == NULL || (dst != NULL && length < MESSAGE_LENGTH))
-        return -1;
-    // Si no hay mensajes disponibles retorna de inmediato
-    if (queue->last < 0)
-        return 0;
-    
-    while (xSemaphoreTake(queue->mutex, 100) != pdTRUE); // blockear hasta recibir control
-
-    if (dst != NULL) memcpy(dst, queue->messages[0], strlen(queue->messages[0]) + 1);
-    if (priority != NULL) *priority = queue->priority[0];
-    for (int i = 0; i < QUEUE_SIZE; i++){
-        if (i < QUEUE_SIZE-1){
-            memcpy(queue->messages[i], queue->messages[i+1], MESSAGE_LENGTH);
-            queue->priority[i] = queue->priority[i+1];
-        } else {
-            memset(queue->messages[i], 0, MESSAGE_LENGTH);
-            queue->priority[i] = 0u;
-        }
+    uint64_t deadline = now_ms() + 3000;
+    while (!tx.complete && now_ms() < deadline) {
+        if (protocol_tx_poll(&uart, &tx, &packet) != PROTOCOL_OK) return -1;
     }
-    queue->last--;
-    queue->available = (queue->last >= 0);
-
-    xSemaphoreGive(queue->mutex); // devolver control
-    return 1;
+    return tx.complete && tx.valid ? 0 : -1;
 }
 
-/* Obtener la accion del boton presionado */
-static char* get_key_action(int button){
-    switch (button){
-        case 0: return "switch";
-        case 1: return "prev";
-        case 2: return "next";
-        case 3: return "confirm";
-    }
-    return "not_binded";
-}
-
-// =================================================================================
-// Tareas
-// =================================================================================
-
-/* Tarea para gestion de protocolo de comunicacion */
-static void protocol_task(void *arg){
-    // << Variables locales del task >>
-    uint64_t local_last = get_time_ms();
-    bool resync = false;    // bandera de sincronizacion
-    // << Loop de protocolo >>
-    int state  = 0;  // estado de FSM
-    while (1){
-        // ---------------------------------------------------------------
-        /* Intento de sincronizacion */
-        if (resync){
-            state = 0; // esperar un nuevo mensaje
-            // << Reiniciar las FSM >>
-            protocol_tx_init(&tx, &tx_packet); // reset TX FSM
-            protocol_rx_init(&rx, &rx_packet); // reset RX FSM
-            // << Remover condicion >>
-            resync = false;
+static void communication_task(void *unused) {
+    (void)unused;
+    protocol_rx_t rx = {0};
+    serial_packet_t packet = {0};
+    protocol_frame_t frame = {0};
+    char response[PROTOCOL_PAYLOAD_BYTES + 1];
+    protocol_rx_init(&rx, &packet);
+    uint64_t last_byte = now_ms();
+    for (;;) {
+        collect_buttons();
+        fw_screen_expire(&app, now_ms());
+        protocol_rx_state_t before = rx.state;
+        size_t processed = packet.processed;
+        protocol_errno_t err = protocol_rx_poll(&uart, &rx, &packet);
+        if (rx.state != before || packet.processed != processed) last_byte = now_ms();
+        if (err != PROTOCOL_OK ||
+            (!rx.complete && rx.state != PROTOCOL_RX_HEADER && now_ms() - last_byte > 2000)) {
+            protocol_rx_init(&rx, &packet);
+            last_byte = now_ms();
+            vTaskDelay(1);
+            continue;
         }
-        // ---------------------------------------------------------------
-        /* Determinar LED activo y de control */
-        int active  = (state == 0) ? LED0 : LED1; // activo:  RX o TX
-        int control = (state == 0) ? LED1 : LED0; // control/debug: RX o TX
-        // ---------------------------------------------------------------
-        /* (0): RX state */
-        /* RX se encarga de recibir mensajes */
-        if (state == 0){
-            // << Actualizar LEDs de protocolo >>
-            board_gpio_write(active, GPIO_HIGH); // RX activo
-            board_gpio_write(control, GPIO_LOW); // control inactivo
-            // << Poll RX FSM >>
-            protocol_rx_state_t previous = rx.state;
-            protocol_rx_poll(&uart, &rx, &rx_packet);
-            if (rx.state != previous) local_last = get_time_ms(); // medir el tiempo al detectar actividad
-            // << Check RX status >>
-            if (rx.complete && rx.valid){
-                // Mensaje invalido (respuesta default)
-                char *response = unknown_msg;
-                tx_frame.relevance = 0u;
-                // Mensaje valido
-                // (Cargar buffer al frame)
-                protocol_set_buffer_to_frame(&rx_frame, rx.buffer, sizeof(rx.buffer));
-                // (Cargar mensaje/payload)
-                char *message = (char*) rx_frame.payload;
-                // (Revisar mensaje y prioridad)
-                if (rx_frame.relevance == 0u && strcmp(message, "PING") == 0) response = pong; // ping -> pong
-                else if (rx_frame.relevance >= ACCEPT_CRITERIA) { // mensajes prioritarios
-                    board_gpio_write(control, GPIO_HIGH); // señalar mensajes prioritarios
-                    while (append(message, rx_frame.length, rx_frame.relevance, &in) > 0);
-                }
-                // Definir respuesta
-                // [Cargar respuesta al frame]
-                int loaded = 0;
-                if (out.available)
-                    loaded = consume(tx_frame.payload, sizeof(tx_frame.payload), &tx_frame.relevance, &out); // consumir un mensaje
-                if (loaded < 1)
-                    memcpy(tx_frame.payload, response, strlen(response) + 1);
-                tx_frame.length = strlen((char*) tx_frame.payload) + 1; // incluir '\0'
-                // [Cargar frame al buffer]
-                protocol_set_frame_to_buffer(&tx_frame, tx.buffer, sizeof(tx.buffer));
-                // Transicion a TX
-                state = 1;
+        if (!rx.complete) continue;
+        if (rx.valid &&
+            protocol_set_buffer_to_frame(&frame, rx.buffer, sizeof(rx.buffer)) == PROTOCOL_OK &&
+            frame.version == PROTOCOL_VERSION && frame.length <= PROTOCOL_PAYLOAD_BYTES) {
+            int reply = fw_screen_handle(&app, (const char *)frame.payload,
+                frame.length, now_ms(), response, sizeof(response));
+            if (reply == 1) {
+                /* No unsolicited button TX: only responses to a host request.
+                 * A missing host ACK abandons this response after a bounded wait.
+                 */
+                fw_screen_reply_done(&app, send_response(response) == 0);
             }
         }
-        /* (1): TX state */
-        /* TX se encarga de enviar mensajes */
-        if (state == 1){
-            // << Actualizar LEDs de protocolo >>
-            board_gpio_write(active, GPIO_HIGH); // TX activo
-            board_gpio_write(control, GPIO_LOW); // control inactivo
-            // << Poll TX FSM >>
-            protocol_tx_state_t previous = tx.state;
-            protocol_tx_poll(&uart, &tx, &tx_packet);
-            if (tx.state != previous) local_last = get_time_ms(); // medir tiempo al detectar actividad
-            // << Check TX status >>
-            if (tx.complete && tx.valid) {
-                board_gpio_write(control, GPIO_HIGH); // señalar mensaje completo y valido
-                // Transicion a RX
-                state = 0;
-            }
-        }
-        // ---------------------------------------------------------------
-        /* Logica de desicronizacion */
-        uint64_t now = get_time_ms(); // obtener tiempo actual
-        if (now - local_last >= TIMEOUT_MS){
-            // Indicar resincronizacion
-            resync = true;
-            // Actualizar ultimo tiempo de actividad
-            local_last = now;
-        }
+        protocol_rx_init(&rx, &packet);
+        last_byte = now_ms();
     }
 }
 
-// =================================================================================
-// Codigo fuente
-// =================================================================================
-
-// Arduino-style setup function
-void setup(void){
-    /* Add your setup code here */
-    // -------------------------------------------------
-    // Configuracion de pines
-    // -------------------------------------------------
-    // + Pines para LEDs de protocol
-    board_gpio_init(LED0, GPIO_OUTPUT); // protocol 0
-    board_gpio_init(LED1, GPIO_OUTPUT); // protocol 1
-    // + Pines para LEDS de debug
-    board_gpio_init(LED2, GPIO_OUTPUT); // debug 0
-    board_gpio_init(LED3, GPIO_OUTPUT); // debug 1
-    // + Pines de botones
-    board_gpio_init(BTN0, GPIO_INPUT);  // alternar
-    board_gpio_init(BTN1, GPIO_INPUT);  // anterior
-    board_gpio_init(BTN2, GPIO_INPUT);  // siguiente
-    board_gpio_init(BTN3, GPIO_INPUT);  // confirmar
-    // + Pines de I2C
-    // -------------------------------------------------
-    // Configuracion de interfaces y controladores
-    // -------------------------------------------------
-    // + Perifericos I2C
-    // + Perifericos SPI
-    // + Interfaz serial UART
-    uart_config = (esp32_uart_configs_t){
-        .port_num = UART_PORT,
-        .baudrate = SERIAL_BAUDRATE,
-        .rx_buffer_size = 1024,
-        .tx_buffer_size = 0,
-        .tick_ms = 100
-    };
-    SETUP ( serial_configure(&uart, &uart_config) != SERIAL_OK ); // configurar puerto UART
-    // + Interfaz de protocolo CRC-16
-    SETUP ( protocol_tx_init(&tx, &tx_packet) != PROTOCOL_OK);  // configurar TX
-    SETUP ( protocol_rx_init(&rx, &rx_packet) != PROTOCOL_OK);  // configurar RX
-    // -------------------------------------------------
-    // Inicializar variables y objetos compartidos
-    // -------------------------------------------------
-    // + Colas de mensajes recibidos
-    in.mutex = xSemaphoreCreateMutex();
-    in.available = false;
-    in.last = -1;
-    for (int i = 0; i < QUEUE_SIZE; i++){
-        in.priority[i] = 0u;
-        memset(in.messages[i], 0, MESSAGE_LENGTH);
+void app_main(void) {
+    /* UART0 is the CP210x data channel. Never log protocol-time messages there. */
+    esp_log_level_set("*", ESP_LOG_NONE);
+    struct fw_screen_ops ops = {0};
+    screen_board_init(&ops);
+    uint16_t *pixels = heap_caps_calloc(FW_SCREEN_PIXELS, sizeof(*pixels), MALLOC_CAP_8BIT);
+    if (!pixels) ops.panel_ready = false;
+    fw_screen_init(&app, &ops, pixels);
+    if (ops.lcd_ready) {
+        if (ops.lcd(ops.context, 0, "Imagen: Sin imagen") ||
+            ops.lcd(ops.context, 1, "Filtro: Sin filtro") ||
+            ops.lcd(ops.context, 2, "Seleccion: imagen") ||
+            ops.lcd(ops.context, 3, "Esperando al host")) app.ops.lcd_ready = false;
     }
-    // + Colas de mensajes para enviar
-    out.mutex = xSemaphoreCreateMutex();
-    out.available = false;
-    out.last = -1;
-    for (int i = 0; i < QUEUE_SIZE; i++){
-        out.priority[i] = 0u;
-        memset(out.messages[i], 0, MESSAGE_LENGTH);
+    button_queue = xQueueCreate(32, sizeof(uint8_t));
+    if (!button_queue) {
+        screen_board_deinit();
+        free(pixels);
+        return;
     }
-    // + Temporizadores de alta resolucion
-    start = get_time_ms();
-    last = start;
-    // -------------------------------------------------
-    // Configuracion de estimulos iniciales
-    // -------------------------------------------------
-    // + Estimulos para LEDs
-    board_gpio_write(LED0, GPIO_LOW);
-    board_gpio_write(LED1, GPIO_LOW);
-    board_gpio_write(LED2, GPIO_LOW);
-    board_gpio_write(LED3, GPIO_LOW);
-    // + Estimulo para habilitar control I2C
-    // -------------------------------------------------
-    // Configuracion de tareas
-    // -------------------------------------------------
-    // + Gestion de protocolo
-    xTaskCreate(protocol_task, "protocol_task", 1024, NULL, 2, NULL);
-    // + Gestion de I2C
-    // + Gestion de SPI
-}
-
-// Arduino-style loop function
-void loop(void){
-    /* Add your loop code here */
-    // -------------------------------------------------
-    // Obtener tiempo actual
-    // -------------------------------------------------
-    uint64_t now = get_time_ms();
-    // -------------------------------------------------
-    // Lectura de inputs
-    // -------------------------------------------------
-    // + Lectura de niveles logicos
-    board_gpio_read(BTN0, &btn_in[0]);
-    board_gpio_read(BTN1, &btn_in[1]);
-    board_gpio_read(BTN2, &btn_in[2]);
-    board_gpio_read(BTN3, &btn_in[3]);
-    // + Interpretacion de inputs
-    if (now - last >= DEBOUNCE_MS){
-        for (int i = 0; i < 4; i++)
-            buttons[i] = (!buttons[i] && btn_in[i] == GPIO_HIGH);
-        last = now;
+    esp32_uart_configs_t config = {.port_num = UART_NUM_0,
+        .baudrate = SCREEN_LINK_BAUDRATE, .rx_buffer_size = 8192,
+        .tx_buffer_size = 1024, .tick_ms = 10};
+    bool uart_installed = serial_configure(&uart, &config) == SERIAL_OK;
+    if (!uart_installed || uart_set_pin(UART_NUM_0, 1, 3,
+        UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK) {
+        if (uart_installed) uart_driver_delete(UART_NUM_0);
+        vQueueDelete(button_queue);
+        screen_board_deinit();
+        free(pixels);
+        return;
     }
-    // -------------------------------------------------
-    // Escritura de outputs
-    // -------------------------------------------------
-    // + Escritura en LEDs
-    // board_gpio_write(LED2, GPIO_LOW);
-    // board_gpio_write(LED3, GPIO_LOW);
-    // -------------------------------------------------
-    // Lectura de mensajes recibidos
-    // -------------------------------------------------
-    if (in.available){
-        if (consume(input, sizeof(input), NULL, &in) == 1){
-            // Definir campos esperados
-            JsonField fields[] = {
-                {.name = "command", .pair = { 0 }},
-                {.name = "action", .pair = { 0 }}
-            };
-            // Parsear objecto
-            if ( read_object(input, strlen(input), fields, COUNT(fields)) == JSON_PARSE_OK ){
-                // Leer valores
-                read_string(&fields[0], command, sizeof(command));
-                read_uint(&fields[1], &action, sizeof(action));
-                if (strcmp(command, "led") == 0){
-                    if (action == 0) {
-                        board_gpio_write(LED2, GPIO_HIGH);
-                        board_gpio_write(LED3, GPIO_LOW);
-                    } else if (action == 1) {
-                        board_gpio_write(LED2, GPIO_LOW);
-                        board_gpio_write(LED3, GPIO_HIGH);
-                    } else if (action == 2) {
-                        board_gpio_write(LED2, GPIO_LOW);
-                        board_gpio_write(LED3, GPIO_LOW);
-                    }
-                }
-                memset(command, 0, sizeof(command));
-            }
-            // Limpiar buffer
-            memset(input, 0, sizeof(input));
-        }
+    TaskHandle_t button_handle = NULL;
+    if (ops.buttons_ready && xTaskCreate(button_task, "screen_buttons", 2048, NULL, 6, &button_handle) != pdPASS)
+        app.ops.buttons_ready = false;
+    /* A larger stack is required by JSON parsing and SPI/I2C operations. */
+    if (xTaskCreate(communication_task, "screen_comm", 12288, NULL, 5, NULL) != pdPASS) {
+        if (button_handle) vTaskDelete(button_handle);
+        uart_driver_delete(UART_NUM_0);
+        vQueueDelete(button_queue);
+        screen_board_deinit();
+        free(pixels);
+        app.pixels = NULL;
+        return;
     }
-    // -------------------------------------------------
-    // Escritura de eventos
-    // -------------------------------------------------
-    for (int i = 0; i < 4; i++){
-        if (buttons[i]){
-            // Contruir objeto
-            char* btn_event  = "button_pressed";
-            JsonString btn_event_str = {.string = btn_event, .length = strlen(btn_event)};
-
-            char* btn_action = get_key_action(i);
-            JsonString btn_action_str = {.string = btn_action, .length = strlen(btn_action)};
-
-            JsonPair pairs[] = {
-                {.name = "event", .value = &btn_event_str, .size = sizeof(btn_event_str), .type = JSON_STRING},
-                {.name = "action", .value = &btn_action_str, .size = sizeof(btn_action_str), .type = JSON_STRING}
-            };
-            JsonObject object = {.pairs = pairs, .count = COUNT(pairs)};
-
-            // Serializar objeto
-            size_t written = 0;
-            if (write_object(&object, output, sizeof(output), &written, true) == JSON_SERIALIZE_OK){
-                output[written] = '\0';
-                // Enviar objeto
-                while (append(output, strlen(output)+1, ACCEPT_CRITERIA+1, &out) > 0); // incluir '\0';
-            }
-            // Limpiar buffer
-            memset(output, 0, sizeof(output));
-            // Remover accion
-            buttons[i] = false;
-        }
-    }
-}
-
-// ESP32 main application entry point
-void app_main(void){
-    // << Setup logic >>
-    setup();
-
-    // << Failure loop >>
-    if (SETUP_FAILURE) while(1);
-
-    // << Procedure loop >>
-    while(1) loop();
 }

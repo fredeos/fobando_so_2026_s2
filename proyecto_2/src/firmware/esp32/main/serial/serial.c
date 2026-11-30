@@ -31,12 +31,14 @@ serial_errno_t serial_configure(void* _obj, void* _config){
         conf->tx_buffer_size, 
         0, NULL, 0
     );
-    if (driver_errno == ESP_FAIL)
+    if (driver_errno != ESP_OK)
         return SERIAL_FAILURE;
 
     esp_err_t conf_errno = uart_param_config(conf->port_num, &config);
-    if (conf_errno == ESP_FAIL)
+    if (conf_errno != ESP_OK) {
+        uart_driver_delete(conf->port_num);
         return SERIAL_FAILURE;
+    }
 
     uart_flush_input(conf->port_num);
     // << Set the UART port >>

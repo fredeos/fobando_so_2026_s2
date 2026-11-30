@@ -15,6 +15,7 @@ if(SCREEN_COMM_DEMO)
     set(ESP32_MAIN_SOURCE "main_demo_screen_comm.c")
 else()
     set(ESP32_MAIN_SOURCE "main.c")
+    list(APPEND ESP32_MAIN_SOURCE "screen_app.c" "screen_board.c")
 endif()
 
 file(GLOB THIRD_PARTY
@@ -24,7 +25,7 @@ file(GLOB THIRD_PARTY
 idf_component_register(
     SRCS 
         # Main prorgram
-        "${ESP32_MAIN_SOURCE}"
+        ${ESP32_MAIN_SOURCE}
         # Sources
         ${COMMON_SOURCES}
         "gpio/gpio.c"
@@ -42,5 +43,7 @@ idf_component_register(
     REQUIRES 
         esp_driver_uart
         esp_driver_gpio
+        esp_driver_spi
+        esp_driver_i2c
         esp_timer
 )

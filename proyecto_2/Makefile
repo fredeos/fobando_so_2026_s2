@@ -35,7 +35,7 @@ LDLIBS := -pthread -lm -lcrypto
 # =============================================================================
 PORT ?= /dev/ttyUSB0
 
-IDF_ACTIVATE ?= $(HOME)/.espressif/tools/activate_idf_v6.1.sh
+IDF_ACTIVATE ?= $(HOME)/esp/esp-idf/export.sh
 
 PICO_SDK_PATH ?= $(HOME)/pico-sdk
 export PICO_SDK_PATH
@@ -130,19 +130,22 @@ $(SCREEN_LIB_BUILD)/%.o: $(SCREEN_LIB_SRC)/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
 .PHONY: screen-library
-screen-library: $(SCREEN_LIB_OBJECTS)
+screen-library: $(SCREEN_LIB_OBJECTS) screen-driver-library
 	@mkdir -p $(dir $(SCREEN_LIB_OUT))
-	ar rcs $(SCREEN_LIB_OUT) $(SCREEN_LIB_OBJECTS)
+	ar rcs $(SCREEN_LIB_OUT) $(SCREEN_LIB_OBJECTS) $(SCREEN_DRIVER_OBJECTS)
 
-# Host-side screen device driver, linked with the existing POSIX serial and
-# framing protocol implementations. The ESP32 firmware is a separate target.
+# Host transport library: kernel ioctl backend and legacy POSIX demo backend.
+# The ESP32 firmware and kernel module are separate targets.
 SCREEN_DRIVER_OUT := $(OUT_DIR)/libscreen_driver.a
 SCREEN_DRIVER_OBJECTS := $(BUILD_DIR)/driver/screen_driver.o \
 	$(BUILD_DIR)/serial/serial.o \
 	$(BUILD_DIR)/common/protocol/protocol_misc.o \
 	$(BUILD_DIR)/common/protocol/protocol_tx.o \
 	$(BUILD_DIR)/common/protocol/protocol_rx.o \
-	$(BUILD_DIR)/common/conversion.o
+	$(BUILD_DIR)/common/conversion.o \
+	$(BUILD_DIR)/common/json/json_parse.o \
+	$(BUILD_DIR)/common/json/json_parse_utils.o \
+	$(BUILD_DIR)/third_party/coreJSON/core_json.o
 
 .PHONY: screen-driver-library
 screen-driver-library: $(SCREEN_DRIVER_OBJECTS)
@@ -219,24 +222,27 @@ client-release:
 # =============================================================================
 # Makefile ESP32 rules and variables
 # =============================================================================
-.PHONY: esp-config esp-build esp-flash esp-demo-build esp-demo-flash
+.PHONY: esp-config esp-build esp-flash esp-demo-build esp-demo-flash esp-menuconfig
+
+esp-menuconfig:
+	bash -c 'if [ -f "$(IDF_ACTIVATE)" ]; then source "$(IDF_ACTIVATE)" || exit; fi; $(ESP_IDF) -C $(ESP_SRC) -B $(ESP_BUILD) -DSDKCONFIG=$(abspath $(ESP_BUILD))/sdkconfig -DSDKCONFIG_DEFAULTS=$(abspath $(ESP_SRC))/sdkconfig.defaults menuconfig'
 
 esp-config: dirs
 	@mkdir -p $(dir ${ESP_BUILD})
 	@echo "Setting up ESP device..."
-	bash -c 'if [ -f "$(IDF_ACTIVATE)" ]; then source "$(IDF_ACTIVATE)" || exit; fi; if ! command -v "$(ESP_IDF)" >/dev/null 2>&1; then echo "ESP-IDF no está activo. Active ESP-IDF o indique IDF_ACTIVATE=/ruta/al/export.sh"; exit 1; fi; $(ESP_IDF) -C $(ESP_SRC) -B $(ESP_BUILD) set-target esp32'
+	bash -c 'if [ -f "$(IDF_ACTIVATE)" ]; then source "$(IDF_ACTIVATE)" || exit; fi; if ! command -v "$(ESP_IDF)" >/dev/null 2>&1; then echo "ESP-IDF no está activo. Active ESP-IDF o indique IDF_ACTIVATE=/ruta/al/export.sh"; exit 1; fi; $(ESP_IDF) -C $(ESP_SRC) -B $(ESP_BUILD) -DSDKCONFIG=$(abspath $(ESP_BUILD))/sdkconfig -DSDKCONFIG_DEFAULTS=$(abspath $(ESP_SRC))/sdkconfig.defaults set-target esp32'
 	@echo ""
 
 esp-build:
 	@mkdir -p $(dir ${ESP_BUILD})
 	@echo "Building ESP32 project files..."
-	bash -c 'if [ -f "$(IDF_ACTIVATE)" ]; then source "$(IDF_ACTIVATE)" || exit; fi; if ! command -v "$(ESP_IDF)" >/dev/null 2>&1; then echo "ESP-IDF no está activo. Active ESP-IDF o indique IDF_ACTIVATE=/ruta/al/export.sh"; exit 1; fi; $(ESP_IDF) -C $(ESP_SRC) -B $(ESP_BUILD) build'
+	bash -c 'if [ -f "$(IDF_ACTIVATE)" ]; then source "$(IDF_ACTIVATE)" || exit; fi; if ! command -v "$(ESP_IDF)" >/dev/null 2>&1; then echo "ESP-IDF no está activo. Active ESP-IDF o indique IDF_ACTIVATE=/ruta/al/export.sh"; exit 1; fi; $(ESP_IDF) -C $(ESP_SRC) -B $(ESP_BUILD) -DSDKCONFIG=$(abspath $(ESP_BUILD))/sdkconfig -DSDKCONFIG_DEFAULTS=$(abspath $(ESP_SRC))/sdkconfig.defaults build'
 	@echo "[DONE]"
 	@echo ""
 
 esp-flash:
 	@echo "Flashing ESP32..."
-	bash -c 'if [ -f "$(IDF_ACTIVATE)" ]; then source "$(IDF_ACTIVATE)" || exit; fi; if ! command -v "$(ESP_IDF)" >/dev/null 2>&1; then echo "ESP-IDF no está activo. Active ESP-IDF o indique IDF_ACTIVATE=/ruta/al/export.sh"; exit 1; fi; $(ESP_IDF) -C $(ESP_SRC) -B $(ESP_BUILD) -p "$(PORT)" flash'
+	bash -c 'if [ -f "$(IDF_ACTIVATE)" ]; then source "$(IDF_ACTIVATE)" || exit; fi; if ! command -v "$(ESP_IDF)" >/dev/null 2>&1; then echo "ESP-IDF no está activo. Active ESP-IDF o indique IDF_ACTIVATE=/ruta/al/export.sh"; exit 1; fi; $(ESP_IDF) -C $(ESP_SRC) -B $(ESP_BUILD) -DSDKCONFIG=$(abspath $(ESP_BUILD))/sdkconfig -DSDKCONFIG_DEFAULTS=$(abspath $(ESP_SRC))/sdkconfig.defaults -p "$(PORT)" flash'
 	@echo "[DONE]"
 	@echo ""
 
@@ -245,13 +251,13 @@ esp-flash:
 esp-demo-build:
 	@mkdir -p $(dir $(ESP_DEMO_BUILD))
 	@echo "Building ESP32 screen communication demo..."
-	bash -c 'if [ -f "$(IDF_ACTIVATE)" ]; then source "$(IDF_ACTIVATE)" || exit; fi; if ! command -v "$(ESP_IDF)" >/dev/null 2>&1; then echo "ESP-IDF no está activo. Active ESP-IDF o indique IDF_ACTIVATE=/ruta/al/export.sh"; exit 1; fi; $(ESP_IDF) -C $(ESP_SRC) -B $(ESP_DEMO_BUILD) -DSCREEN_COMM_DEMO=ON build'
+	bash -c 'if [ -f "$(IDF_ACTIVATE)" ]; then source "$(IDF_ACTIVATE)" || exit; fi; if ! command -v "$(ESP_IDF)" >/dev/null 2>&1; then echo "ESP-IDF no está activo. Active ESP-IDF o indique IDF_ACTIVATE=/ruta/al/export.sh"; exit 1; fi; $(ESP_IDF) -C $(ESP_SRC) -B $(ESP_DEMO_BUILD) -DSDKCONFIG=$(abspath $(ESP_DEMO_BUILD))/sdkconfig -DSDKCONFIG_DEFAULTS=$(abspath $(ESP_SRC))/sdkconfig.defaults -DSCREEN_COMM_DEMO=ON build'
 	@echo "[DONE]"
 	@echo ""
 
 esp-demo-flash: esp-demo-build
 	@echo "Flashing ESP32 screen communication demo to $(PORT)..."
-	bash -c 'if [ -f "$(IDF_ACTIVATE)" ]; then source "$(IDF_ACTIVATE)" || exit; fi; if ! command -v "$(ESP_IDF)" >/dev/null 2>&1; then echo "ESP-IDF no está activo. Active ESP-IDF o indique IDF_ACTIVATE=/ruta/al/export.sh"; exit 1; fi; $(ESP_IDF) -C $(ESP_SRC) -B $(ESP_DEMO_BUILD) -p "$(PORT)" flash'
+	bash -c 'if [ -f "$(IDF_ACTIVATE)" ]; then source "$(IDF_ACTIVATE)" || exit; fi; if ! command -v "$(ESP_IDF)" >/dev/null 2>&1; then echo "ESP-IDF no está activo. Active ESP-IDF o indique IDF_ACTIVATE=/ruta/al/export.sh"; exit 1; fi; $(ESP_IDF) -C $(ESP_SRC) -B $(ESP_DEMO_BUILD) -DSDKCONFIG=$(abspath $(ESP_DEMO_BUILD))/sdkconfig -DSDKCONFIG_DEFAULTS=$(abspath $(ESP_SRC))/sdkconfig.defaults -p "$(PORT)" flash'
 	@echo "[DONE]"
 	@echo ""
 
@@ -336,6 +342,10 @@ screen-kernel-info:
 	@mkdir -p "$(OUT_DIR)"
 	$(CC) $(CFLAGS) tools/esp_screen_info.c -o "$(OUT_DIR)/esp-screen-info"
 
+.PHONY: screen-control-demo
+screen-control-demo: screen-library
+	$(CC) $(CFLAGS) tools/screen_control_demo.c -L$(OUT_DIR) -lscreen -o "$(OUT_DIR)/screen-control-demo"
+
 # Software-only tests compile the same protocol engine linked into the module.
 .PHONY: screen-protocol-test
 screen-protocol-test:
@@ -345,3 +355,30 @@ screen-protocol-test:
 		src/common/protocol/protocol_misc.c src/common/conversion.c \
 		-o "$(BUILD_DIR)/tests/esp-screen-protocol-test"
 	"$(BUILD_DIR)/tests/esp-screen-protocol-test"
+
+.PHONY: screen-library-test
+screen-library-test: screen-library
+	@mkdir -p "$(BUILD_DIR)/tests"
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/screen_library_test.c src/screen/screen.c src/driver/screen_driver.c \
+		src/serial/serial.c src/common/protocol/protocol_misc.c \
+		src/common/protocol/protocol_tx.c src/common/protocol/protocol_rx.c \
+		src/common/conversion.c src/common/json/json_parse.c \
+		src/common/json/json_parse_utils.c third_party/coreJSON/core_json.c \
+		-Wl,--wrap=open,--wrap=close,--wrap=ioctl \
+		-o "$(BUILD_DIR)/tests/screen-library-test"
+	"$(BUILD_DIR)/tests/screen-library-test"
+
+.PHONY: screen-firmware-test
+screen-firmware-test: screen-library
+	@mkdir -p "$(BUILD_DIR)/tests"
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -Isrc/firmware/esp32/main \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/screen_firmware_test.c src/firmware/esp32/main/screen_app.c \
+		src/screen/screen.c src/driver/screen_driver.c src/serial/serial.c \
+		src/common/protocol/protocol_misc.c src/common/protocol/protocol_tx.c \
+		src/common/protocol/protocol_rx.c src/common/conversion.c \
+		src/common/json/json_parse.c src/common/json/json_parse_utils.c \
+		third_party/coreJSON/core_json.c -Wl,--wrap=open,--wrap=close,--wrap=ioctl \
+		-o "$(BUILD_DIR)/tests/screen-firmware-test"
+	"$(BUILD_DIR)/tests/screen-firmware-test"

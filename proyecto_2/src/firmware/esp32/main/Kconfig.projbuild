@@ -1,0 +1,108 @@
+menu "Project 2 screen hardware"
+
+config SCREEN_TFT_ENABLED
+    bool "Enable ST7735S TFT"
+    default y
+config SCREEN_TFT_SCK
+    int "TFT SPI SCK GPIO"
+    range 0 33
+    default 18
+config SCREEN_TFT_MOSI
+    int "TFT SPI MOSI GPIO"
+    range 0 33
+    default 23
+config SCREEN_TFT_CS
+    int "TFT chip select GPIO"
+    range 0 33
+    default 5
+config SCREEN_TFT_DC
+    int "TFT data/command GPIO"
+    range 0 33
+    default 17
+config SCREEN_TFT_RST
+    int "TFT reset GPIO"
+    range 0 33
+    default 16
+config SCREEN_TFT_BL
+    int "TFT backlight GPIO (-1: externally powered)"
+    range -1 33
+    default -1
+config SCREEN_TFT_HZ
+    int "TFT SPI clock Hz"
+    range 100000 16000000
+    default 8000000
+config SCREEN_TFT_X_OFFSET
+    int "TFT column offset"
+    range 0 4
+    default 2
+config SCREEN_TFT_Y_OFFSET
+    int "TFT row offset"
+    range 0 2
+    default 1
+config SCREEN_TFT_MADCTL
+    hex "TFT MADCTL (portrait: keep bit 0x20 clear)"
+    default 0xC8
+config SCREEN_TFT_INVERT
+    bool "Invert TFT colors"
+    default n
+
+config SCREEN_LCD_ENABLED
+    bool "Enable HD44780 20x4 with PCF8574"
+    default y
+config SCREEN_LCD_SDA
+    int "LCD I2C SDA GPIO"
+    range 0 33
+    default 21
+config SCREEN_LCD_SCL
+    int "LCD I2C SCL GPIO"
+    range 0 33
+    default 22
+config SCREEN_LCD_ADDRESS
+    hex "PCF8574 7-bit I2C address (verify backpack jumpers)"
+    range 0x08 0x77
+    default 0x27
+config SCREEN_LCD_ENABLE_PIN
+    int "Optional external LCD enable GPIO (-1: no enable circuit)"
+    range -1 33
+    default -1
+config SCREEN_LCD_RS_BIT
+    int "Backpack RS output bit (D4..D7 must be P4..P7)"
+    range 0 3
+    default 0
+config SCREEN_LCD_RW_BIT
+    int "Backpack RW output bit"
+    range 0 3
+    default 1
+config SCREEN_LCD_E_BIT
+    int "Backpack E output bit"
+    range 0 3
+    default 2
+config SCREEN_LCD_BL_BIT
+    int "Backpack backlight output bit"
+    range 0 3
+    default 3
+config SCREEN_LCD_BL_ACTIVE_HIGH
+    bool "Backpack backlight active high"
+    default y
+
+config SCREEN_BUTTON_SWITCH
+    int "Switch image/filter button GPIO"
+    range 0 39
+    default 32
+config SCREEN_BUTTON_PREV
+    int "Previous button GPIO"
+    range 0 39
+    default 25
+config SCREEN_BUTTON_NEXT
+    int "Next button GPIO"
+    range 0 39
+    default 27
+config SCREEN_BUTTON_CONFIRM
+    int "Confirm button GPIO (GPIO12 must not be pulled high at reset)"
+    range 0 39
+    default 12
+config SCREEN_BUTTON_ACTIVE_LOW
+    bool "Buttons connect to GND with pull-ups (recommended)"
+    default y
+
+endmenu

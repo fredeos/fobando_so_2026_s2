@@ -53,16 +53,18 @@ static int read_raw_image(const char *path, uint8_t *pixels, size_t expected_siz
 
 /* Demo de extremo a extremo: cargar RAW, abrir UART, transmitir y cerrar. */
 int main(int argc, char **argv) {
-    if (argc < 2 || argc > 4) {
-        fprintf(stderr, "Uso: %s DISPOSITIVO_SERIAL [IMAGEN_RAW [CANALES: 1|3]]\n", argv[0]);
+    int kernel = argc > 1 && strcmp(argv[1], "--kernel") == 0;
+    int first = kernel ? 2 : 1;
+    if (argc - first < 1 || argc - first > 3) {
+        fprintf(stderr, "Uso: %s [--kernel] DISPOSITIVO [IMAGEN_RAW [CANALES: 1|3]]\n", argv[0]);
         fprintf(stderr, "Si no se indica IMAGEN_RAW, se usa %s.\n", DEFAULT_TEST_IMAGE);
         fprintf(stderr, "La imagen debe ser 128x160, sin cabecera; canales por defecto: 3 (BGR888).\n");
         return EXIT_FAILURE;
     }
 
-    const char *image_path = argc >= 3 ? argv[2] : DEFAULT_TEST_IMAGE;
+    const char *image_path = argc > first + 1 ? argv[first + 1] : DEFAULT_TEST_IMAGE;
     uint8_t channels = 3u;
-    if (argc == 4 && parse_channels(argv[3], &channels) < 0) {
+    if (argc > first + 2 && parse_channels(argv[first + 2], &channels) < 0) {
         fprintf(stderr, "Cantidad de canales invalida; use 1 (GRAY8) o 3 (BGR888).\n");
         return EXIT_FAILURE;
     }
@@ -82,8 +84,9 @@ int main(int argc, char **argv) {
     }
 
     screen_driver_t driver = {0};
-    screen_driver_status_t status = screen_driver_open(&driver, argv[1],
-                                                       SCREEN_DRIVER_BAUDRATE);
+    screen_driver_status_t status = kernel ?
+        screen_driver_open_kernel(&driver, argv[first], SCREEN_DRIVER_BAUDRATE) :
+        screen_driver_open(&driver, argv[first], SCREEN_DRIVER_BAUDRATE);
     if (status != SCREEN_DRIVER_OK) {
         fprintf(stderr, "No se pudo abrir el dispositivo serial (codigo %d).\n", status);
         free(pixels);
@@ -91,7 +94,7 @@ int main(int argc, char **argv) {
     }
 
     printf("UART abierto: %s a %u baudios. Enviando %s (128x160, %s, %zu bytes)...\n",
-           argv[1], SCREEN_DRIVER_BAUDRATE, image_path,
+           argv[first], SCREEN_DRIVER_BAUDRATE, image_path,
            channels == 1u ? "GRAY8" : "BGR888", image_size);
     status = screen_driver_send_image_with_progress(
         &driver, pixels, image_size, SCREEN_DRIVER_WIDTH, SCREEN_DRIVER_HEIGHT,

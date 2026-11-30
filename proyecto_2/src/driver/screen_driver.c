@@ -4,16 +4,30 @@
 
 #include "common/protocol.h"
 #include "serial/posix.h"
+#include "common/json.h"
+#include "uapi/esp_screen.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 #define DRIVER_POLL_DELAY_NS 1000000L
 #define DRIVER_RESPONSE_TIMEOUT_MS 5000u
 #define DRIVER_HEX_PREFIX_CAPACITY 192u
+
+static uint64_t monotonic_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
+}
+
+static screen_driver_status_t protocol_error(void) {
+    return errno == ETIMEDOUT ? SCREEN_DRIVER_TIMEOUT : SCREEN_DRIVER_PROTOCOL_ERROR;
+}
 
 /* Pausa breve para evitar consulta activa al esperar datos de respuesta/ACK. */
 static void poll_delay(void) {
@@ -35,6 +49,17 @@ static screen_driver_status_t send_protocol_payload(screen_driver_t *driver,
     if (payload == NULL || payload_size == 0 || payload_size > PROTOCOL_PAYLOAD_BYTES)
         return SCREEN_DRIVER_INVALID_ARGUMENT;
 
+    if (driver->kernel_backend) {
+        struct esp_screen_message message = {0};
+        message.length = (uint32_t)payload_size;
+        message.relevance = 1u;
+        message.timeout_ms = DRIVER_RESPONSE_TIMEOUT_MS;
+        memcpy(message.payload, payload, payload_size);
+        /* The kernel owns framing and ACKs. Never also run protocol_tx_poll. */
+        return ioctl(driver->serial_fd, ESP_SCREEN_IOC_SEND, &message) == 0 ?
+            SCREEN_DRIVER_OK : protocol_error();
+    }
+
     frame.relevance = 1u;
     frame.length = (uint32_t)payload_size;
     memcpy(frame.payload, payload, payload_size);
@@ -43,7 +68,8 @@ static screen_driver_status_t send_protocol_payload(screen_driver_t *driver,
         protocol_set_frame_to_buffer(&frame, tx.buffer, sizeof(tx.buffer)) != PROTOCOL_OK)
         return SCREEN_DRIVER_PROTOCOL_ERROR;
 
-    for (unsigned attempt = 0; attempt < PROTOCOL_MAX_ATTEMPTS && !tx.complete; ++attempt) {
+    const uint64_t deadline = monotonic_ms() + DRIVER_RESPONSE_TIMEOUT_MS;
+    while (!tx.complete && monotonic_ms() < deadline) {
         if (protocol_tx_poll(&driver->serial_fd, &tx, &packet) != PROTOCOL_OK)
             return SCREEN_DRIVER_PROTOCOL_ERROR;
         /* State transitions and UART writes are immediate; only ACK polling needs pacing. */
@@ -58,40 +84,184 @@ static screen_driver_status_t send_protocol_payload(screen_driver_t *driver,
  * del ACK binario (por trama), esta respuesta confirma que el ESP32 aceptó la
  * transferencia completa y debe incluir el mismo ID de mensaje.
  */
-static screen_driver_status_t receive_application_response(screen_driver_t *driver,
-                                                           uint32_t message_id) {
+screen_driver_status_t screen_driver_receive_message(screen_driver_t *driver,
+    uint8_t *data, size_t capacity, size_t *read_size, unsigned int timeout_ms) {
+    if (read_size != NULL)
+        *read_size = 0;
+    if (driver == NULL || !driver->initialized)
+        return SCREEN_DRIVER_NOT_INITIALIZED;
+    if (driver->needs_reopen)
+        return SCREEN_DRIVER_INVALID_STATE;
+    if (data == NULL || read_size == NULL || capacity < PROTOCOL_PAYLOAD_BYTES ||
+        timeout_ms == 0 || timeout_ms > ESP_SCREEN_MAX_TIMEOUT_MS)
+        return SCREEN_DRIVER_INVALID_ARGUMENT;
+
+    if (driver->kernel_backend) {
+        struct esp_screen_message message = {0};
+        message.timeout_ms = timeout_ms;
+        if (ioctl(driver->serial_fd, ESP_SCREEN_IOC_RECEIVE, &message) < 0)
+            return protocol_error();
+        if (message.length > PROTOCOL_PAYLOAD_BYTES)
+            return SCREEN_DRIVER_PROTOCOL_ERROR;
+        memcpy(data, message.payload, message.length);
+        *read_size = message.length;
+        return SCREEN_DRIVER_OK;
+    }
+
     protocol_rx_t rx = {0};
     serial_packet_t packet = {0};
-    const unsigned max_polls = DRIVER_RESPONSE_TIMEOUT_MS * 1000u;
-
+    const uint64_t deadline = monotonic_ms() + timeout_ms;
     if (protocol_rx_init(&rx, &packet) != PROTOCOL_OK)
         return SCREEN_DRIVER_PROTOCOL_ERROR;
-
-    for (unsigned poll = 0; poll < max_polls && !rx.complete; ++poll) {
+    while (!rx.complete && monotonic_ms() < deadline) {
         if (protocol_rx_poll(&driver->serial_fd, &rx, &packet) != PROTOCOL_OK)
             return SCREEN_DRIVER_PROTOCOL_ERROR;
         if (!rx.complete)
             poll_delay();
     }
-    if (!rx.complete || !rx.valid)
-        return SCREEN_DRIVER_PROTOCOL_ERROR;
-
+    if (!rx.complete)
+        return SCREEN_DRIVER_TIMEOUT;
     protocol_frame_t response = {0};
-    if (protocol_set_buffer_to_frame(&response, rx.buffer, sizeof(rx.buffer)) != PROTOCOL_OK ||
-        response.version != PROTOCOL_VERSION || response.length == 0 ||
-        response.length > PROTOCOL_PAYLOAD_BYTES)
+    if (!rx.valid ||
+        protocol_set_buffer_to_frame(&response, rx.buffer, sizeof(rx.buffer)) != PROTOCOL_OK ||
+        response.version != PROTOCOL_VERSION || response.length > PROTOCOL_PAYLOAD_BYTES)
         return SCREEN_DRIVER_PROTOCOL_ERROR;
+    memcpy(data, response.payload, response.length);
+    *read_size = response.length;
+    return SCREEN_DRIVER_OK;
+}
 
-    /* Application response contract: same id, response/send, data.status=ok. */
-    char expected[128];
-    int length = snprintf(expected, sizeof(expected),
-                          "{\"id\":%u,\"type\":\"response\",\"command\":\"send\","
-                          "\"data\":{\"status\":\"ok\"}}",
-                          message_id);
-    if (length < 0 || (size_t)length != response.length ||
-        memcmp(response.payload, expected, response.length) != 0)
+static int string_is(const JsonField *field, const char *text) {
+    return field->pair.jsonType == JSONString &&
+        field->pair.valueLength == strlen(text) &&
+        memcmp(field->pair.value, text, field->pair.valueLength) == 0;
+}
+
+/* Require an integer ID, without accepting decimals, signs or uint overflow. */
+static int id_is(const JsonField *field, uint32_t expected) {
+    uint32_t id = 0;
+    if (field->pair.jsonType != JSONNumber || field->pair.valueLength == 0)
+        return 0;
+    for (size_t i = 0; i < field->pair.valueLength; ++i) {
+        unsigned char c = (unsigned char)field->pair.value[i];
+        if (c < '0' || c > '9' || id > (UINT32_MAX - (c - '0')) / 10u)
+            return 0;
+        id = id * 10u + (c - '0');
+    }
+    return id == expected;
+}
+
+static screen_driver_status_t receive_application_response(screen_driver_t *driver,
+                                                           uint32_t message_id) {
+    uint8_t payload[PROTOCOL_PAYLOAD_BYTES];
+    size_t size = 0;
+    screen_driver_status_t result = screen_driver_receive_message(driver, payload,
+        sizeof(payload), &size, DRIVER_RESPONSE_TIMEOUT_MS);
+    if (result != SCREEN_DRIVER_OK)
+        return result;
+    /* Whitespace and key order are not significant. The parser rejects duplicate
+     * and unknown fields; data.message is optional for an error response.
+     */
+    while (size && (payload[size - 1] == ' ' || payload[size - 1] == '\n' ||
+                    payload[size - 1] == '\r' || payload[size - 1] == '\t'))
+        --size;
+    JsonField fields[] = {
+        {.name = "id"}, {.name = "type"}, {.name = "command"}, {.name = "data"}
+    };
+    if (read_object((const char *)payload, size, fields, COUNT(fields)) != JSON_PARSE_OK ||
+        !id_is(&fields[0], message_id) || !string_is(&fields[1], "response") ||
+        !string_is(&fields[2], "send") || fields[3].pair.jsonType != JSONObject)
         return SCREEN_DRIVER_DEVICE_REJECTED;
+    JsonField data[] = {{.name = "status"}, {.name = "message"}};
+    const JSONPair_t *object = &fields[3].pair;
+    char *optional = NULL;
+    size_t optional_length = 0;
+    JSONStatus_t optional_status = JSON_Search((char *)object->value, object->valueLength,
+        "message", 7, &optional, &optional_length);
+    size_t count = optional_status == JSONSuccess ? 2u : 1u;
+    if (read_object(object->value, object->valueLength, data, count) != JSON_PARSE_OK ||
+        !string_is(&data[0], "ok"))
+        return SCREEN_DRIVER_DEVICE_REJECTED;
+    return SCREEN_DRIVER_OK;
+}
 
+screen_driver_status_t screen_driver_command(screen_driver_t *driver,
+    const char *command, const char *data_json, uint8_t *response,
+    size_t response_capacity, size_t *response_size) {
+    if (response_size) *response_size = 0;
+    if (!driver || !driver->initialized) return SCREEN_DRIVER_NOT_INITIALIZED;
+    if (driver->needs_reopen) return SCREEN_DRIVER_INVALID_STATE;
+    if (!command || !data_json || !response || !response_size || response_capacity < 512 ||
+        (strcmp(command, "clear") && strcmp(command, "status") && strcmp(command, "lcd") &&
+         strcmp(command, "configure") && strcmp(command, "events")))
+        return SCREEN_DRIVER_INVALID_ARGUMENT;
+    size_t input_size = strlen(data_json);
+    if (!input_size || data_json[0] != '{' || data_json[input_size - 1] != '}' ||
+        JSON_Validate(data_json, input_size) != JSONSuccess)
+        return SCREEN_DRIVER_INVALID_ARGUMENT;
+    uint32_t id = driver->next_message_id;
+    char payload[513];
+    int n = snprintf(payload, sizeof(payload),
+        "{\"id\":%u,\"type\":\"request\",\"command\":\"%s\",\"data\":%s}", id, command, data_json);
+    if (n <= 0 || (size_t)n >= sizeof(payload)) return SCREEN_DRIVER_INVALID_ARGUMENT;
+    if (++driver->next_message_id == 0) driver->next_message_id = 1;
+    screen_driver_status_t result = send_protocol_payload(driver, (const uint8_t *)payload, (size_t)n);
+    if (result == SCREEN_DRIVER_OK)
+        result = screen_driver_receive_message(driver, response, response_capacity,
+                                                response_size, 5000);
+    if (result != SCREEN_DRIVER_OK) {
+        driver->needs_reopen = 1;
+        return result;
+    }
+    while (*response_size && (response[*response_size - 1] == ' ' ||
+        response[*response_size - 1] == '\n' || response[*response_size - 1] == '\r' ||
+        response[*response_size - 1] == '\t')) --*response_size;
+    JsonField fields[] = {{.name="id"}, {.name="type"}, {.name="command"}, {.name="data"}};
+    if (read_object((const char *)response, *response_size, fields, COUNT(fields)) != JSON_PARSE_OK ||
+        !id_is(&fields[0], id) || !string_is(&fields[1], "response") ||
+        !string_is(&fields[2], command) || fields[3].pair.jsonType != JSONObject) {
+        driver->needs_reopen = 1;
+        return SCREEN_DRIVER_PROTOCOL_ERROR;
+    }
+    size_t start = 0, next = 0;
+    JSONPair_t pair = {0};
+    JSONStatus_t status;
+    bool found = false, accepted = false;
+    while ((status = JSON_Iterate(fields[3].pair.value, fields[3].pair.valueLength,
+                                  &start, &next, &pair)) == JSONSuccess) {
+        if (pair.keyLength == 6 && !memcmp(pair.key, "status", 6)) {
+            if (found || pair.jsonType != JSONString) break;
+            found = true;
+            accepted = pair.valueLength == 2 && !memcmp(pair.value, "ok", 2);
+        }
+    }
+    if (!found || status != JSONNotFound) {
+        driver->needs_reopen = 1;
+        return SCREEN_DRIVER_PROTOCOL_ERROR;
+    }
+    return accepted ? SCREEN_DRIVER_OK : SCREEN_DRIVER_DEVICE_REJECTED;
+}
+
+screen_driver_status_t screen_driver_poll_event(screen_driver_t *driver,
+    uint8_t *event, size_t capacity, size_t *read_size) {
+    if (read_size) *read_size = 0;
+    if (!event || capacity < 512 || !read_size) return SCREEN_DRIVER_INVALID_ARGUMENT;
+    uint8_t response[512];
+    size_t length = 0;
+    screen_driver_status_t result = screen_driver_command(driver, "events", "{}",
+        response, sizeof(response), &length);
+    if (result != SCREEN_DRIVER_OK) return result;
+    JsonField fields[] = {{.name="id"}, {.name="type"}, {.name="command"}, {.name="data"}};
+    JsonField data[] = {{.name="status"}, {.name="event"}, {.name="dropped"}};
+    if (read_object((const char *)response, length, fields, COUNT(fields)) != JSON_PARSE_OK ||
+        read_object(fields[3].pair.value, fields[3].pair.valueLength, data, COUNT(data)) != JSON_PARSE_OK ||
+        (data[1].pair.jsonType != JSONNull && data[1].pair.jsonType != JSONObject)) {
+        driver->needs_reopen = 1;
+        return SCREEN_DRIVER_PROTOCOL_ERROR;
+    }
+    if (data[1].pair.jsonType == JSONNull) return SCREEN_DRIVER_OK;
+    memcpy(event, data[1].pair.value, data[1].pair.valueLength);
+    *read_size = data[1].pair.valueLength;
     return SCREEN_DRIVER_OK;
 }
 
@@ -150,15 +320,55 @@ screen_driver_status_t screen_driver_open(screen_driver_t *driver,
                                           unsigned int baudrate) {
     if (driver == NULL || serial_device == NULL || serial_device[0] == '\0' || baudrate == 0)
         return SCREEN_DRIVER_INVALID_ARGUMENT;
+    if (driver->initialized)
+        return SCREEN_DRIVER_INVALID_STATE;
 
     driver->serial_fd = -1;
     driver->next_message_id = 1u;
     driver->initialized = 0u;
+    driver->kernel_backend = 0u;
+    driver->needs_reopen = 0u;
     posix_serial_config_t config = {serial_device, baudrate};
     if (serial_configure(&driver->serial_fd, &config) != SERIAL_OK)
         return SCREEN_DRIVER_ERROR;
     driver->initialized = 1u;
     return SCREEN_DRIVER_OK;
+}
+
+screen_driver_status_t screen_driver_open_kernel(screen_driver_t *driver,
+                                                 const char *device,
+                                                 unsigned int baudrate) {
+    if (driver == NULL || device == NULL || device[0] == '\0' ||
+        (baudrate != 115200u && baudrate != 921600u))
+        return SCREEN_DRIVER_INVALID_ARGUMENT;
+    if (driver->initialized)
+        return SCREEN_DRIVER_INVALID_STATE;
+    driver->serial_fd = -1;
+    driver->kernel_backend = 1u;
+    driver->needs_reopen = 0u;
+    int fd = open(device, O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return SCREEN_DRIVER_ERROR;
+    struct esp_screen_info info = {0};
+    struct esp_screen_config config = {0};
+    if (ioctl(fd, ESP_SCREEN_IOC_GET_INFO, &info) < 0 ||
+        info.abi_version != ESP_SCREEN_ABI_VERSION ||
+        info.vendor_id != ESP_SCREEN_USB_VENDOR ||
+        info.product_id != ESP_SCREEN_USB_PRODUCT ||
+        !(info.capabilities & ESP_SCREEN_CAP_PROTOCOL) ||
+        ioctl(fd, ESP_SCREEN_IOC_GET_CONFIG, &config) < 0)
+        goto fail;
+    config.baudrate = baudrate;
+    config.flags = 0;
+    if (ioctl(fd, ESP_SCREEN_IOC_SET_CONFIG, &config) < 0)
+        goto fail;
+    driver->serial_fd = fd;
+    driver->next_message_id = 1u;
+    driver->initialized = 1u;
+    return SCREEN_DRIVER_OK;
+fail:
+    close(fd);
+    return SCREEN_DRIVER_ERROR;
 }
 
 /*
@@ -173,6 +383,8 @@ screen_driver_status_t screen_driver_send_image_with_progress(
     screen_driver_progress_fn progress, void *context) {
     if (driver == NULL || pixels == NULL || !driver->initialized)
         return SCREEN_DRIVER_NOT_INITIALIZED;
+    if (driver->needs_reopen)
+        return SCREEN_DRIVER_INVALID_STATE;
     if (width != SCREEN_DRIVER_WIDTH || height != SCREEN_DRIVER_HEIGHT ||
         (channels != 1u && channels != 3u))
         return SCREEN_DRIVER_INVALID_ARGUMENT;
@@ -222,13 +434,18 @@ screen_driver_status_t screen_driver_send_image_with_progress(
         screen_driver_status_t sent = send_image_chunk(driver, message_id, chunk,
                                                        total_chunks, pixels + offset,
                                                        count, format);
-        if (sent != SCREEN_DRIVER_OK)
+        if (sent != SCREEN_DRIVER_OK) {
+            driver->needs_reopen = 1u;
             return sent;
+        }
         if (progress != NULL)
             progress(chunk + 1u, total_chunks, context);
     }
 
-    return receive_application_response(driver, message_id);
+    screen_driver_status_t result = receive_application_response(driver, message_id);
+    if (result != SCREEN_DRIVER_OK)
+        driver->needs_reopen = 1u;
+    return result;
 }
 
 /* Variante sin callback para consumidores que no requieren progreso. */
@@ -252,5 +469,6 @@ screen_driver_status_t screen_driver_close(screen_driver_t *driver) {
     int result = close(driver->serial_fd);
     driver->serial_fd = -1;
     driver->initialized = 0u;
+    driver->needs_reopen = 0u;
     return result == 0 ? SCREEN_DRIVER_OK : SCREEN_DRIVER_ERROR;
 }
