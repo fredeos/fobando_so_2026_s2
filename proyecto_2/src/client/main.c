@@ -12,6 +12,7 @@
 
 // + Modulos
 #include "common/json.h"
+#include "client/header.h"
 
 #include "client/protocol/worker.h"
 
