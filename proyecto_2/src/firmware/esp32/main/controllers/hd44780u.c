@@ -15,37 +15,37 @@
 // Funciones auxiliares
 // =================================================================================
 
-/* Mapear la direccion de memoria a la que corresponde un par <fila,columna>*/
-static uint8_t map_address(uint8_t row, uint8_t column, uint8_t row_limit, uint8_t column_limit){
-    uint8_t base_addr = 0x00u;
-    // Truncar fila y columna
-    uint8_t trow = row;
-    if (trow > row_limit - 1) trow = row_limit-1;
-    uint8_t tcolumn = column;
-    if (tcolumn > column_limit-1) tcolumn = column_limit-1;
-    // Procesar fila
-    switch (trow){
-        case 0u: {
-            base_addr = 0x00u;
-            break;
-        }
-        case 1u: {
-            base_addr = 0x40u;
-            break;
-        }
-        case 2u: {
-            base_addr = 0x14u;
-            break;
-        }
-        case 3u: {
-            base_addr = 0x54u;
-            break;
-        }
+/* Mapear un par <columna,fila> a una direccion en un LCD 2004 */
+static uint8_t map_address(
+    uint8_t row,
+    uint8_t column,
+    uint8_t row_limit,
+    uint8_t column_limit
+) {
+    // Look-up table
+    static const uint8_t row_addresses[] = {
+        0x00u,
+        0x40u,
+        0x14u,
+        0x54u
+    };
+
+    // Validar dimensions
+    if (row_limit == 0u || column_limit == 0u || row_limit > 4u) {
+        return 0u;
     }
-    // Procesar columna
-    base_addr += tcolumn;
-    // Retornar direccion
-    return base_addr;
+
+    // Truncar coordenadas
+    if (row >= row_limit) {
+        row = row_limit - 1u;
+    }
+
+    if (column >= column_limit) {
+        column = column_limit - 1u;
+    }
+
+    // Obtener direccion fisica
+    return row_addresses[row] + column;
 }
 
 /* Obtener los nibbles altos y bajos de un byte */
@@ -139,6 +139,10 @@ int hd44780u_write(hd44780u_t* device, const char* text){
     if (device == NULL || text == NULL)
         return -1;
     // << Secuencia de escritura >>
+    // Determinar ancho disponible en la pantalla
+    size_t  len = strlen(text); // largo del texto
+    uint8_t available_width = device->columns - device->cursor.column; // ancho de fila
+    size_t  cap = (available_width < len) ? available_width : len; // truncar ancho
     // Mapear direccion del cursor
     uint8_t address = map_address(device->cursor.row, device->cursor.column, device->rows, device->columns);
 
@@ -146,8 +150,7 @@ int hd44780u_write(hd44780u_t* device, const char* text){
     send_command(&device->handle, command);
     vTaskDelay(pdMS_TO_TICKS(5));
     // Escribir datos
-    size_t len = strlen(text);
-    for (size_t i = 0; i < len; i++){
+    for (size_t i = 0; i < cap; i++){
         uint8_t character = text[i];
         send_data(&device->handle, character);
         vTaskDelay(pdMS_TO_TICKS(5));

@@ -489,8 +489,10 @@ void setup(void){
     /* Configurar otro mensaje en LCD */
     // + Gestion de I2C
     hd44780u_clear(&lcd);
-    lcd.cursor.row = 2; lcd.cursor.column = 0;
+    lcd.cursor.row = 2; lcd.cursor.column = 2;
     hd44780u_write(&lcd, "Escuchando...");
+    lcd.cursor.row = 3; lcd.cursor.column = 2;
+    hd44780u_write(&lcd, "Hola");
     // + Inicializar tarea de protocolo
     /* Una vez inicializados ambos dispositivos */
     xTaskCreate(protocol_task, "protocol_task", 1024, NULL, 2, NULL);
