@@ -49,10 +49,15 @@
 // Includes
 // ================================================================================
 // + Drivers
+#include "peripherals/i2c.h"
 
 // + Libraries
 
 // + C Libraries
+#include <stdint.h>
+#include <string.h>
+#include <stddef.h>
+#include <stdbool.h>
 
 // + Third party libraries
 
@@ -69,8 +74,35 @@
 extern "C" {
 #endif
 // --------------------------------------------------------------------------------
-// 
+// HD44780U misc
 // --------------------------------------------------------------------------------
+
+/* Estructura para representar el cursor de escritura del HD4478U */
+typedef struct {
+    uint8_t row;
+    uint8_t column;
+} cursor_t;
+
+/* Estructura para representar un dispositovo I2C del HD44780U */
+typedef struct {
+    uint8_t rows;
+    uint8_t columns;
+    cursor_t cursor;
+    i2c_master_dev_handle_t handle;
+} hd44780u_t;
+
+// --------------------------------------------------------------------------------
+// HD44780U misc
+// --------------------------------------------------------------------------------
+
+/* Inicializar el control del dispostivo */
+int hd44780u_init(hd44780u_t* device);
+
+/* Lee la ultima posicion del cursor y escribe el string dado en esa posicion */
+int hd44780u_write(hd44780u_t* device, const char* text);
+
+/* Limpiar el display del dispositivo */
+int hd44780u_clear(hd44780u_t* device);
 
 // --------------------------------------------------------------------------------
 #ifdef __cplusplus

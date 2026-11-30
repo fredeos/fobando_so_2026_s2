@@ -34,6 +34,8 @@
 
 #include "timing/timing.h"   // temporizador ESP
 
+#include "controllers/hd44780u.h" // controlador de pantalla LCD
+
 // + Librerias
 #include "freertos/FreeRTOS.h" // FreeRTOS
 #include "freertos/task.h"     // tasks/tareas FreeRTOS
@@ -130,7 +132,8 @@ serial_packet_t rx_packet;
 // + Objeto de I2C LCD
 i2c_master_bus_handle_t bus_handle;
 i2c_bus_configs_t bus_configs;
-i2c_master_dev_handle_t device_handle;
+
+hd44780u_t lcd;
 i2c_dev_configs_t dev_configs;
 
 // + Objeto de SPI OLED
@@ -364,11 +367,16 @@ void setup(void){
     board_gpio_init(BTN2, GPIO_INPUT);  // siguiente
     board_gpio_init(BTN3, GPIO_INPUT);  // confirmar
     // + Pines de I2C
-    board_gpio_init(OE, GPIO_OUTPUT);  // confirmar
+    board_gpio_init(OE, GPIO_OUTPUT);   // confirmar
     // -------------------------------------------------
     // Configuracion de interfaces y controladores
     // -------------------------------------------------
     // + Perifericos I2C
+    lcd = (hd44780u_t){
+        .rows = 0,
+        .columns = 0,
+        .cursor = {.row = 0, .column = 0}
+    };
     bus_configs = (i2c_bus_configs_t){
         .port_num = I2C_MASTER_NUM,
         .gpio_sda = SDA,
@@ -379,7 +387,7 @@ void setup(void){
         .addr_len = LCD_I2C_ADDR_LEN,
         .address  = LCD_I2C_ADDRESS
     };
-    SETUP ( i2c_master_setup(&bus_handle, bus_configs, &device_handle, &dev_configs, 1) != I2C_OK );
+    SETUP ( i2c_master_setup(&bus_handle, bus_configs, &lcd.handle, &dev_configs, 1) != I2C_OK );
     // + Perifericos SPI
     spi_configs = (spi_device_configs_t){
         .host_id = SPI_HOST,
@@ -443,6 +451,8 @@ void setup(void){
     // + Gestion de protocolo
     xTaskCreate(protocol_task, "protocol_task", 1024, NULL, 2, NULL);
     // + Gestion de I2C
+    hd44780u_init(&lcd);
+    hd44780u_write(&lcd, "Hello");
     // + Gestion de SPI
 }
 

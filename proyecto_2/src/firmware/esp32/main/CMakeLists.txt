@@ -18,6 +18,7 @@ idf_component_register(
         "timing/timing.c"
         "peripherals/i2c.c"
         "peripherals/spi.c"
+        "controllers/hd44780u.c"
         # Third party
         "${THIRD_PARTY}/coreJSON/core_json.c"
         
