@@ -127,9 +127,10 @@ static void send_rgb666(spi_device_handle_t* spi_device, uint8_t* components, si
         // Obtener indice de color { R=0, G=1, B=2 };
         size_t index = i % 3;
         // Truncar valor y enviar
-        data = (components[i] >> rgb[index]) & 0x3F;
+        uint8_t truncate = (components[i] >> rgb[index]) & 0x3F;
+        data = truncate << 2;
         // Enviar datos
-        send_data(spi_device, data);
+        send_byte(spi_device, data);
     }
 }
 

@@ -103,7 +103,7 @@
 #define SPI_CLOCK_SPEED 10u * 1000u * 1000u // frecuencia de reloj (10MHz)
 
 // + Configuracion de pantalla
-#define TFT_RGB_MODE PIXEL_RGB565 /* configuracion de color*/
+#define TFT_RGB_MODE PIXEL_RGB666 /* configuracion de color*/
 
 #define TFT_WIDTH  128u /* ancho */
 #define TFT_HEIGHT 160u /* alto */
