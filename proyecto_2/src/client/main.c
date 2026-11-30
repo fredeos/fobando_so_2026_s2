@@ -122,7 +122,7 @@ int main(int argc, char *argv[]){
             }
         }
         /* Escribir mensajes */
-        if (now - last >= ACTION_MS){
+        if (now - last >= ACTION_MS && worker.online){
             // Definir campos del mensaje
             char command[] = "led";
             JsonString command_str = {.string = command, .length = strlen(command)};

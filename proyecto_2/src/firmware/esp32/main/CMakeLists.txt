@@ -16,6 +16,8 @@ idf_component_register(
         "gpio/gpio.c"
         "serial/serial.c"
         "timing/timing.c"
+        "peripherals/i2c.c"
+        "peripherals/spi.c"
         # Third party
         "${THIRD_PARTY}/coreJSON/core_json.c"
         
@@ -29,4 +31,6 @@ idf_component_register(
         esp_driver_uart
         esp_driver_gpio
         esp_timer
+        esp_driver_i2c
+        esp_driver_spi
 )

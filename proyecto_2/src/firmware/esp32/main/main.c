@@ -2,15 +2,9 @@
 // Informacion relevante de la implementacion
 // =================================================================================
 
-/* Sobre el controlador de pantalla OLED (128x160): ST7735S
- *
- *
- *
-*/
-
-/* Sobre el controlador de pantalla LCD (20x4): HD44780U + PCF8574
- *
- *
+/* 
+ * Sobre el controlador de pantalla OLED (128x160): ST7735S
+ * Sobre el controlador de pantalla LCD (20x4): HD44780U + PCF8574
  *
 */
 
@@ -21,6 +15,9 @@
 // + Drivers
 #include "driver/uart.h" // UART driver
 #include "gpio/gpio.h"   // GPIO driver
+
+#include "peripherals/i2c.h" // I2C driver
+#include "peripherals/spi.h" // SPI driver
 
 #include "serial/esp32.h"    // interfaz UART
 #include "serial/serial.h"   // interfaz serial
@@ -40,7 +37,7 @@
 // + Librerias
 #include "freertos/FreeRTOS.h" // FreeRTOS
 #include "freertos/task.h"     // tasks/tareas FreeRTOS
-#include "freertos/semphr.h"
+#include "freertos/semphr.h"   // semafores FreeRTOS
 
 // =================================================================================
 // Configuracion de pines
@@ -92,6 +89,16 @@
 #define DEBOUNCE_MS 100u  // 100 ms
 #define TIMEOUT_MS  1000u // 1000 ms (1s)
 
+// + Dispositivos I2C
+#define LCD_I2C_ADDRESS   0x27u // direccion del dispositivo
+#define LCD_I2C_ADDR_LEN  I2C_ADDR_BIT_LEN_7 // longitud de direccion
+#define I2C_CLOCK_SPEED   100000u   // frecuencia de reloj (100kHz)
+#define I2C_MASTER_NUM    I2C_NUM_0 // puerto 0
+
+// + Dispositivos SPI
+#define SPI_HOST SPI2_HOST // spi host 2
+#define SPI_CLOCK_SPEED 1000000u // frecuencia de reloj (1MHz)
+
 // =================================================================================
 // Scope global
 // =================================================================================
@@ -119,6 +126,16 @@ serial_packet_t tx_packet;
 protocol_frame_t rx_frame;
 protocol_rx_t rx;
 serial_packet_t rx_packet;
+
+// + Objeto de I2C LCD
+i2c_master_bus_handle_t bus_handle;
+i2c_bus_configs_t bus_configs;
+i2c_master_dev_handle_t device_handle;
+i2c_dev_configs_t dev_configs;
+
+// + Objeto de SPI OLED
+spi_device_handle_t spi_handle;
+spi_device_configs_t spi_configs;
 
 // + Objetos de comunicacion
 
@@ -159,6 +176,8 @@ char command[24] = { 0 };
 // =================================================================================
 // Funciones auxiliares
 // =================================================================================
+
+// ------------------------------------[Protocolo]------------------------------------
 
 /* Agregar elemento a la cola */
 static int append(const void* src, size_t length, uint8_t priority, queue_t* queue){
@@ -211,6 +230,10 @@ static int consume(void* dst, size_t length, uint8_t* priority, queue_t* queue){
     xSemaphoreGive(queue->mutex); // devolver control
     return 1;
 }
+
+// ------------------------------------[LCD]------------------------------------
+
+// ------------------------------------[Misc]------------------------------------
 
 /* Obtener la accion del boton presionado */
 static char* get_key_action(int button){
@@ -341,11 +364,35 @@ void setup(void){
     board_gpio_init(BTN2, GPIO_INPUT);  // siguiente
     board_gpio_init(BTN3, GPIO_INPUT);  // confirmar
     // + Pines de I2C
+    board_gpio_init(OE, GPIO_OUTPUT);  // confirmar
     // -------------------------------------------------
     // Configuracion de interfaces y controladores
     // -------------------------------------------------
     // + Perifericos I2C
+    bus_configs = (i2c_bus_configs_t){
+        .port_num = I2C_MASTER_NUM,
+        .gpio_sda = SDA,
+        .gpio_scl = SCL,
+        .clock_speed = I2C_CLOCK_SPEED
+    };
+    dev_configs = (i2c_dev_configs_t){
+        .addr_len = LCD_I2C_ADDR_LEN,
+        .address  = LCD_I2C_ADDRESS
+    };
+    SETUP ( i2c_master_setup(&bus_handle, bus_configs, &device_handle, &dev_configs, 1) != I2C_OK );
     // + Perifericos SPI
+    spi_configs = (spi_device_configs_t){
+        .host_id = SPI_HOST,
+        .gpio_mosi = MOSI,
+        .gpio_miso = MISO,
+        .gpio_sclk = SCK,
+        .gpio_cs = SS,
+        .mode = 0,
+        .clock_speed = SPI_CLOCK_SPEED,
+        .transfer_size = 64,
+        .queue_size = 1
+    };
+    SETUP ( spi_device_setup(&spi_handle, spi_configs) != SPI_OK );
     // + Interfaz serial UART
     uart_config = (esp32_uart_configs_t){
         .port_num = UART_PORT,
@@ -389,6 +436,7 @@ void setup(void){
     board_gpio_write(LED2, GPIO_LOW);
     board_gpio_write(LED3, GPIO_LOW);
     // + Estimulo para habilitar control I2C
+    board_gpio_write(OE, GPIO_HIGH);
     // -------------------------------------------------
     // Configuracion de tareas
     // -------------------------------------------------
