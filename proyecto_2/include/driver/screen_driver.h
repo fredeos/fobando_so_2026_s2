@@ -5,14 +5,15 @@
 #include <stdint.h>
 
 #include "common/screen_link_config.h"
+#include "common/screen_image.h"
 #include "serial/serial.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define SCREEN_DRIVER_WIDTH 128u
-#define SCREEN_DRIVER_HEIGHT 160u
+#define SCREEN_DRIVER_WIDTH SCREEN_IMAGE_WIDTH
+#define SCREEN_DRIVER_HEIGHT SCREEN_IMAGE_HEIGHT
 #define SCREEN_DRIVER_BAUDRATE SCREEN_LINK_BAUDRATE
 
 /*

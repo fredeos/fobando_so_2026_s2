@@ -340,3 +340,18 @@ screen-firmware-link-test:
 			"$(BUILD_DIR)/tests/esp-screen-firmware-link-test" $$fragment $$idle || exit $$?; \
 		done; \
 	done
+
+.PHONY: screen-hardware-test-build
+screen-hardware-test-build: screen-library
+	$(CC) $(CFLAGS) tools/esp_screen_hardware_test.c $(SCREEN_LIB_OUT) \
+		-o "$(OUT_DIR)/esp-screen-hardware-test"
+
+.PHONY: screen-receiver-test
+screen-receiver-test: screen-driver-library
+	@mkdir -p "$(BUILD_DIR)/tests"
+	$(CC) $(CFLAGS) -Werror -I$(ESP_SRC)/main/adapters \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/screen_receiver_test.c $(ESP_SRC)/main/adapters/screen_receiver.c \
+		$(SCREEN_DRIVER_OUT) -Wl,--wrap=open,--wrap=close,--wrap=ioctl \
+		-o "$(BUILD_DIR)/tests/screen-receiver-test"
+	"$(BUILD_DIR)/tests/screen-receiver-test"
