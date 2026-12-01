@@ -323,3 +323,20 @@ screen-library-test: screen-library
 		src/common/json/json_parse_utils.c third_party/coreJSON/core_json.c \
 		-Wl,--wrap=open,--wrap=close,--wrap=ioctl -o "$(BUILD_DIR)/tests/screen-library-test"
 	"$(BUILD_DIR)/tests/screen-library-test"
+
+# Real firmware serial adapter/FSM/task body connected to the kernel engine.
+# Hardware, FreeRTOS scheduling and the ESP-IDF UART internals are simulated.
+.PHONY: screen-firmware-link-test
+screen-firmware-link-test:
+	python3 tests/extract_firmware_protocol_task.py
+	$(CC) $(CFLAGS) -Itests/stubs -I$(ESP_SRC)/main/serial -Ikernel/esp_screen -Ibuild/tests \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/esp_screen_firmware_link_test.c $(ESP_SRC)/main/serial/serial.c \
+		kernel/esp_screen/protocol.c src/common/protocol/protocol_tx.c \
+		src/common/protocol/protocol_rx.c src/common/protocol/protocol_misc.c \
+		src/common/conversion.c -o "$(BUILD_DIR)/tests/esp-screen-firmware-link-test"
+	@for fragment in 1 2 7 32 64 256; do \
+		for idle in 0 100 2000; do \
+			"$(BUILD_DIR)/tests/esp-screen-firmware-link-test" $$fragment $$idle || exit $$?; \
+		done; \
+	done

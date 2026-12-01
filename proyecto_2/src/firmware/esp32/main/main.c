@@ -315,7 +315,8 @@ static void protocol_task(void *arg){
                 if (rx_frame.relevance == 0u && strcmp(message, "PING") == 0) response = pong; // ping -> pong
                 else if (rx_frame.relevance >= ACCEPT_CRITERIA) { // mensajes prioritarios
                     board_gpio_write(control, GPIO_HIGH); // señalar mensajes prioritarios
-                    while (append(message, rx_frame.length, rx_frame.relevance, &in) > 0);
+                    while (append(message, rx_frame.length, rx_frame.relevance, &in) > 0)
+                        vTaskDelay(1); // permitir avanzar al consumidor y a las tareas idle
                 }
                 // Definir respuesta
                 // [Cargar respuesta al frame]
@@ -581,7 +582,8 @@ void loop(void){
             if (write_object(&object, output, sizeof(output), &written, true) == JSON_SERIALIZE_OK){
                 output[written] = '\0';
                 // Enviar objeto
-                while (append(output, strlen(output)+1, ACCEPT_CRITERIA+1, &out) > 0); // incluir '\0';
+                while (append(output, strlen(output)+1, ACCEPT_CRITERIA+1, &out) > 0)
+                    vTaskDelay(1); // incluir '\0'; ceder CPU mientras la cola esta llena
             }
             // Limpiar buffer
             memset(output, 0, sizeof(output));
@@ -597,8 +599,13 @@ void app_main(void){
     setup();
 
     // << Failure loop >>
-    if (SETUP_FAILURE) while(1);
+    if (SETUP_FAILURE) while(1) vTaskDelay(1);
 
     // << Procedure loop >>
-    while(1) loop();
+    while(1) {
+        loop();
+        // Sin esta espera main impide ejecutar IDLE0 y dispara el watchdog.
+        // Sus mensajes de diagnostico por UART0 contaminan las tramas seriales.
+        vTaskDelay(1);
+    }
 }

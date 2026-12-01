@@ -70,13 +70,22 @@ static void esp_screen_delete(struct kref *ref)
     kfree(dev);
 }
 
-/* All transport helpers are called with io_lock held and the interface awake. */
+/* All transport helpers are called with io_lock held. Runtime autosuspend is
+ * not supported, so USB core keeps the bound interface active.
+ */
 static int esp_control(struct esp_screen_device *dev, u8 request, u16 value,
                        const void *data, u16 length)
 {
-    return usb_control_msg_send(dev->usb, 0, request, CP_HOST_TO_INTERFACE,
-                                value, dev->info.interface_number, data, length,
-                                ESP_CONTROL_TIMEOUT_MS, GFP_KERNEL);
+    int ret;
+
+    ret = usb_control_msg_send(dev->usb, 0, request, CP_HOST_TO_INTERFACE,
+                               value, dev->info.interface_number, data, length,
+                               ESP_CONTROL_TIMEOUT_MS, GFP_KERNEL);
+    if (ret)
+        dev_err(&dev->interface->dev,
+                "USB control request=0x%02x value=0x%04x length=%u failed: %d\n",
+                request, value, length, ret);
+    return ret;
 }
 
 static bool esp_config_valid(const struct esp_screen_config *cfg)
@@ -173,14 +182,13 @@ static int esp_screen_open(struct inode *inode, struct file *file)
     ret = nonseekable_open(inode, file);
     if (ret)
         goto out_io;
-    ret = usb_autopm_get_interface(dev->interface);
+    /* This driver does not advertise supports_autosuspend or provide PM
+     * callbacks. USB core leaves interface runtime PM disabled in that case;
+     * usb_autopm_get_interface() would fail with -EACCES even while active.
+     */
+    ret = esp_uart_start(dev);
     if (ret)
         goto out_io;
-    ret = esp_uart_start(dev);
-    if (ret) {
-        usb_autopm_put_interface(dev->interface);
-        goto out_io;
-    }
     kref_get(&dev->refs);
     dev->opened = true;
     file->private_data = dev;
@@ -203,7 +211,6 @@ static int esp_screen_release(struct inode *inode, struct file *file)
     dev->rx_length = dev->rx_offset = 0;
     dev->rx_error = 0;
     dev->opened = false;
-    usb_autopm_put_interface(dev->interface);
     mutex_unlock(&dev->io_lock);
     kref_put(&dev->refs, esp_screen_delete);
     return 0;

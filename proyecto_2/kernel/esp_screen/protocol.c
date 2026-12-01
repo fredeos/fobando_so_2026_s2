@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 #ifdef __KERNEL__
 #include <linux/errno.h>
+#include <linux/printk.h>
 #include <linux/string.h>
 #else
 #include <errno.h>
@@ -211,6 +212,20 @@ int esp_protocol_receive(struct esp_protocol_state *state,
     valid = crc == received_crc &&
             state->rx[PROTOCOL_VERSION_OFFSET] == PROTOCOL_VERSION &&
             length <= PROTOCOL_PAYLOAD_BYTES;
+#ifdef __KERNEL__
+    /* Temporary PING diagnostics: bounded wire excerpts on rejected frames.
+     * Keep validation and NACK unchanged; remove excerpts after diagnosis.
+     */
+    if (!valid) {
+        pr_warn_ratelimited("esp_screen: invalid RX frame: version=%u expected=%u length=%u max=%u crc_received=0x%04x crc_calculated=0x%04x\n",
+                            state->rx[PROTOCOL_VERSION_OFFSET], PROTOCOL_VERSION,
+                            length, PROTOCOL_PAYLOAD_BYTES, received_crc, crc);
+        pr_warn_ratelimited("esp_screen: invalid RX head[0..31]=%*ph tail[%u..%u]=%*ph\n",
+                            32, state->rx, PROTOCOL_FRAME_BYTES - 32,
+                            PROTOCOL_FRAME_BYTES - 1, 32,
+                            state->rx + PROTOCOL_FRAME_BYTES - 32);
+    }
+#endif
     make_ack(ack, valid);
     ret = write_all(ops, ack, sizeof(ack), deadline);
     if (ret) {
