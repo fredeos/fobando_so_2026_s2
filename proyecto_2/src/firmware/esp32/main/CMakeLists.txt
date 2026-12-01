@@ -1,6 +1,7 @@
 file(GLOB COMMON_SOURCES
-    "${CMAKE_CURRENT_LIST_DIR}/../../../common/**/*.c"
-    "${CMAKE_CURRENT_LIST_DIR}/../../../common/*.c"
+    "${CMAKE_CURRENT_LIST_DIR}/../../../common/json/*.c"
+    "${CMAKE_CURRENT_LIST_DIR}/../../../common/protocol/*.c"
+    "${CMAKE_CURRENT_LIST_DIR}/../../../common/conversion.c"
 )
 
 file(GLOB THIRD_PARTY

@@ -34,7 +34,7 @@ LDLIBS := -pthread -lm -lcrypto
 # =============================================================================
 PORT ?= /dev/ttyUSB0
 
-IDF_ACTIVATE ?= $(HOME)/.espressif/tools/activate_idf_v6.1.sh
+IDF_ACTIVATE ?= $(HOME)/esp/esp-idf/export.sh
 
 PICO_SDK_PATH ?= $(HOME)/pico-sdk
 export PICO_SDK_PATH
@@ -129,7 +129,7 @@ $(BUILD_DIR)/$(3PARTY_SRC)/%.o: $(3PARTY_SRC)/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Server entry points and MPI modules need OpenMPI's compiler/include paths.
-$(SERVER_OBJS): CC := $(MPICC)
+$(filter $(BUILD_DIR)/server/%.o $(BUILD_DIR)/distributed/%.o,$(SERVER_OBJS)): CC := $(MPICC)
 
 $(BUILD_DIR)/distributed/%.o: $(SRC_DIR)/distributed/%.c
 	@mkdir -p $(dir $@)
