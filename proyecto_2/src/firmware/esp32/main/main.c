@@ -37,6 +37,7 @@
 #include "controllers/hd44780u.h" // controlador de pantalla LCD
 #include "controllers/st7735s.h"  // controlador de pantalla OLED
 #include "adapters/screen_transfer.h"
+#include "adapters/screen_lcd.h"
 
 // + Librerias
 #include "freertos/FreeRTOS.h" // FreeRTOS
@@ -189,6 +190,13 @@ static int draw_received_image(void *device, uint8_t *rgb, size_t length){
     return st7735s_draw(device, rgb, length);
 }
 
+static int write_received_lcd(void *context, unsigned row, const char *line){
+    hd44780u_t *device = context;
+    device->cursor.row = (uint8_t)row;
+    device->cursor.column = 0;
+    return hd44780u_write(device, line);
+}
+
 // =================================================================================
 // Definiciones
 // =================================================================================
@@ -326,6 +334,13 @@ static void protocol_task(void *arg){
                 screen_transfer_result_t handled = is_ping ? SCREEN_TRANSFER_UNHANDLED :
                     screen_transfer_process(&image_transfer, rx_frame.payload, rx_frame.length,
                         get_time_ms(), tx_frame.payload, sizeof(tx_frame.payload), &reply_length);
+                if (!is_ping && handled == SCREEN_TRANSFER_UNHANDLED) {
+                    screen_lcd_result_t lcd_result = screen_lcd_process(rx_frame.payload,
+                        rx_frame.length, write_received_lcd, &lcd, tx_frame.payload,
+                        sizeof(tx_frame.payload), &reply_length);
+                    if (lcd_result == SCREEN_LCD_REPLY) handled = SCREEN_TRANSFER_REPLY;
+                    else if (lcd_result == SCREEN_LCD_ERROR) handled = SCREEN_TRANSFER_ERROR;
+                }
                 if (handled == SCREEN_TRANSFER_WAIT || handled == SCREEN_TRANSFER_ERROR) {
                     protocol_rx_init(&rx, &rx_packet);
                     local_last = get_time_ms();
@@ -421,8 +436,8 @@ void setup(void){
     // -------------------------------------------------
     // + Perifericos I2C
     lcd = (hd44780u_t){
-        .rows = 4,
-        .columns = 20,
+        .rows = SCREEN_LCD_ROWS,
+        .columns = SCREEN_LCD_COLUMNS,
         .cursor = {.row = 0, .column = 0}
     };
     bus_configs = (i2c_bus_configs_t){

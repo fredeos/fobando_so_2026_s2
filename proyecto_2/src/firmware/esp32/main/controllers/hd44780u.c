@@ -8,6 +8,9 @@
 // Definiciones
 // =================================================================================
 
+/* Detener la secuencia al detectar el primer error I2C. */
+#define LCD_TRY(operation) do { if ((operation) != 0) return -1; } while (0)
+
 /* Contruir una instruccion para el display LCD (aplicar las mascaras necesarias) */
 #define BUILD(data, BT, E, RW, RS) (data << 4) | (BT << 3) | (E << 2) | (RW << 1) | RS
 
@@ -55,33 +58,37 @@ static void get_nibbles(uint8_t value, uint8_t* upper, uint8_t* lower){
 }
 
 /* Enviar 2 pulsos de transferencia de nibble */
-static void send_nibble(i2c_master_dev_handle_t* i2c_device, uint8_t nibble, uint8_t rs){
+static int send_nibble(i2c_master_dev_handle_t* i2c_device, uint8_t nibble, uint8_t rs){
     uint8_t output = 0x00u;
 
     output = BUILD(nibble, 0x01u, 0x01u, 0x00u, rs); // E = 1
-    i2c_write(i2c_device, &output, sizeof(output));
+    LCD_TRY(i2c_write(i2c_device, &output, sizeof(output)));
 
     output = BUILD(nibble, 0x01u, 0x00u, 0x00u, rs); // E = 0
-    i2c_write(i2c_device, &output, sizeof(output));
+    LCD_TRY(i2c_write(i2c_device, &output, sizeof(output)));
+    return 0;
 }
 
 /* Enviar 1 byte al dispositivo */
-static void send_byte(i2c_master_dev_handle_t* i2c_device, uint8_t byte, uint8_t rs){
+static int send_byte(i2c_master_dev_handle_t* i2c_device, uint8_t byte, uint8_t rs){
     uint8_t upper, lower;
     get_nibbles(byte, &upper, &lower);
 
-    send_nibble(i2c_device, upper, rs);
-    send_nibble(i2c_device, lower, rs);
+    LCD_TRY(send_nibble(i2c_device, upper, rs));
+    LCD_TRY(send_nibble(i2c_device, lower, rs));
+    return 0;
 }
 
 /* Enviar commando al dispositivo */
-static void send_command(i2c_master_dev_handle_t* i2c_device, uint8_t command){
-    send_byte(i2c_device, command, 0x00u);
+static int send_command(i2c_master_dev_handle_t* i2c_device, uint8_t command){
+    LCD_TRY(send_byte(i2c_device, command, 0x00u));
+    return 0;
 }
 
 /* Enviar datos al dispositivo*/
-static void send_data(i2c_master_dev_handle_t* i2c_device, uint8_t data){
-    send_byte(i2c_device, data, 0x01u);
+static int send_data(i2c_master_dev_handle_t* i2c_device, uint8_t data){
+    LCD_TRY(send_byte(i2c_device, data, 0x01u));
+    return 0;
 }
 
 // =================================================================================
@@ -99,35 +106,35 @@ int hd44780u_init(hd44780u_t* device){
     // Enviar nibbles de inicializacion
     command = 0x03u;
 
-    send_nibble(&device->handle, command, 0x00u);
+    LCD_TRY(send_nibble(&device->handle, command, 0x00u));
     vTaskDelay(pdTICKS_TO_MS(5));
-    send_nibble(&device->handle, command, 0x00u);
+    LCD_TRY(send_nibble(&device->handle, command, 0x00u));
     vTaskDelay(pdTICKS_TO_MS(5));
-    send_nibble(&device->handle, command, 0x00u);
+    LCD_TRY(send_nibble(&device->handle, command, 0x00u));
     vTaskDelay(pdTICKS_TO_MS(5));
     // Seleccionar interfaz de 4 bits
     command = 0x02u;
-    send_nibble(&device->handle, command, 0x00u);
+    LCD_TRY(send_nibble(&device->handle, command, 0x00u));
     vTaskDelay(pdMS_TO_TICKS(5));
     // Configurar funcion (lineas y formato)
     command = 0x28u;
-    send_command(&device->handle, command);
+    LCD_TRY(send_command(&device->handle, command));
     vTaskDelay(pdMS_TO_TICKS(5));
     // Display OFF
     command = 0x08u;
-    send_command(&device->handle, command);
+    LCD_TRY(send_command(&device->handle, command));
     vTaskDelay(pdMS_TO_TICKS(5));
     // Limpiar display
     command = 0x01u;
-    send_command(&device->handle, command);
+    LCD_TRY(send_command(&device->handle, command));
     vTaskDelay(pdMS_TO_TICKS(5));
     // Definir modo de entrada
     command = 0x06u;
-    send_command(&device->handle, command);
+    LCD_TRY(send_command(&device->handle, command));
     vTaskDelay(pdMS_TO_TICKS(5));
     // Display ON
     command = 0x0C;
-    send_command(&device->handle, command);
+    LCD_TRY(send_command(&device->handle, command));
     vTaskDelay(pdMS_TO_TICKS(5));
     // << Retorno >>
     return 0;
@@ -136,7 +143,9 @@ int hd44780u_init(hd44780u_t* device){
 /* Lee la ultima posicion del cursor y escribe el string dado en esa posicion */
 int hd44780u_write(hd44780u_t* device, const char* text){
     // << Rechazar objetos nulos >>
-    if (device == NULL || text == NULL)
+    if (device == NULL || text == NULL || device->rows == 0 || device->rows > 4 ||
+        device->columns == 0 || device->cursor.row >= device->rows ||
+        device->cursor.column >= device->columns)
         return -1;
     // << Secuencia de escritura >>
     // Determinar ancho disponible en la pantalla
@@ -147,12 +156,12 @@ int hd44780u_write(hd44780u_t* device, const char* text){
     uint8_t address = map_address(device->cursor.row, device->cursor.column, device->rows, device->columns);
 
     uint8_t command = 0x80u | address;
-    send_command(&device->handle, command);
+    LCD_TRY(send_command(&device->handle, command));
     vTaskDelay(pdMS_TO_TICKS(5));
     // Escribir datos
     for (size_t i = 0; i < cap; i++){
         uint8_t character = text[i];
-        send_data(&device->handle, character);
+        LCD_TRY(send_data(&device->handle, character));
         vTaskDelay(pdMS_TO_TICKS(5));
     }
     // << Retorno >>
@@ -166,7 +175,7 @@ int hd44780u_clear(hd44780u_t* device){
         return -1;
     // << Secuencia de comandos >>
     uint8_t command = 0x01;
-    send_command(&device->handle, command);
+    LCD_TRY(send_command(&device->handle, command));
     vTaskDelay(pdMS_TO_TICKS(5));
     // << Retorno >>
     return 0;

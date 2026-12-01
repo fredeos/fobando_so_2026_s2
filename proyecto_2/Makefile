@@ -333,6 +333,7 @@ screen-firmware-link-test:
 		-fsanitize=address,undefined -fno-omit-frame-pointer \
 		tests/esp_screen_firmware_link_test.c $(ESP_SRC)/main/serial/serial.c \
 		$(ESP_SRC)/main/adapters/screen_receiver.c $(ESP_SRC)/main/adapters/screen_transfer.c \
+		$(ESP_SRC)/main/adapters/screen_lcd.c \
 		kernel/esp_screen/protocol.c src/common/protocol/protocol_tx.c \
 		src/common/protocol/protocol_rx.c src/common/protocol/protocol_misc.c \
 		src/common/conversion.c src/driver/screen_driver.c \
@@ -377,3 +378,15 @@ screen-transfer-test: screen-driver-library
 		$(ESP_SRC)/main/adapters/screen_transfer.c $(SCREEN_DRIVER_OUT) \
 		-o "$(BUILD_DIR)/tests/screen-transfer-test"
 	"$(BUILD_DIR)/tests/screen-transfer-test"
+
+.PHONY: screen-lcd-test screen-lcd-demo
+screen-lcd-test: screen-driver-library
+	@mkdir -p "$(BUILD_DIR)/tests"
+	$(CC) $(CFLAGS) -Werror -Itests/stubs -I$(ESP_SRC)/main \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/screen_lcd_test.c $(ESP_SRC)/main/adapters/screen_lcd.c \
+		$(ESP_SRC)/main/controllers/hd44780u.c $(SCREEN_DRIVER_OUT) -o "$(BUILD_DIR)/tests/screen-lcd-test"
+	"$(BUILD_DIR)/tests/screen-lcd-test"
+
+screen-lcd-demo: screen-library
+	$(CC) $(CFLAGS) tools/screen_lcd_demo.c $(SCREEN_LIB_OUT) -o "$(OUT_DIR)/screen-lcd-demo"

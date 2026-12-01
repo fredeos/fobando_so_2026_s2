@@ -14,6 +14,7 @@ idf_component_register(
         "main.c"
         "adapters/screen_receiver.c"
         "adapters/screen_transfer.c"
+        "adapters/screen_lcd.c"
         # Sources
         ${COMMON_SOURCES}
         "gpio/gpio.c"
