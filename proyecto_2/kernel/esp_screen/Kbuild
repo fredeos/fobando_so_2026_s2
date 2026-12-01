@@ -1,0 +1,3 @@
+obj-m := esp_screen.o
+esp_screen-y := usb.o protocol.o
+ccflags-y += -I$(src)/../../include

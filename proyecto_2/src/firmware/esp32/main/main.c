@@ -1,6 +1,18 @@
-// =================================================================================
-// Informacion relevante de la implementacion
-// =================================================================================
+/* Unified image/LCD/button application. The old LED-only receive demo remains
+ * selectable with SCREEN_COMM_DEMO=ON and has a separate build directory. */
+#include "screen_app.h"
+#include "screen_board.h"
+#include "common/protocol.h"
+#include "common/screen_link_config.h"
+#include "serial/esp32.h"
+#include "serial/serial.h"
+#include "driver/uart.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
 
 /* 
  * Sobre el controlador de pantalla OLED (128x160): ST7735S
@@ -27,12 +39,18 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 
-// + Modulos
-#include "common/protocol.h" // protocolo CRC-16
-#include "common/json.h"     // JSON parser & serializer
+static esp32_uart_t uart;
+static struct fw_screen_app app;
+static QueueHandle_t button_queue;
+static portMUX_TYPE drop_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t button_drops;
 
-#include "timing/timing.h"   // temporizador ESP
+static uint64_t now_ms(void) {
+    return (uint64_t)esp_timer_get_time() / 1000u;
+}
 
 #include "controllers/hd44780u.h" // controlador de pantalla LCD
 #include "controllers/st7735s.h"  // controlador de pantalla OLED
@@ -42,9 +60,20 @@
 #include "freertos/task.h"     // tasks/tareas FreeRTOS
 #include "freertos/semphr.h"   // semafores FreeRTOS
 
-// =================================================================================
-// Configuracion de pines
-// =================================================================================
+static void collect_buttons(void) {
+    uint8_t action;
+    while (xQueueReceive(button_queue, &action, 0) == pdTRUE) {
+        fw_screen_button(&app, action);
+        if (action == 0 && app.ops.lcd_ready && app.ops.lcd)
+            app.ops.lcd(app.ops.context, 2, app.select_filter ?
+                "Seleccion: filtro" : "Seleccion: imagen");
+    }
+    portENTER_CRITICAL(&drop_lock);
+    uint32_t dropped = button_drops;
+    button_drops = 0;
+    portEXIT_CRITICAL(&drop_lock);
+    fw_screen_note_dropped(&app, dropped);
+}
 
 // + LEDs
 #define LED0 33 // protocol 0 (RX)
@@ -202,51 +231,11 @@ static int append(const void* src, size_t length, uint8_t priority, queue_t* que
     // Negar peticiones con valores nulos o largos mayores al
     if (src == NULL || queue == NULL || length > MESSAGE_LENGTH) 
         return -1;
-    // Negar peticiones si la cola esta llena
-    if (queue->last == QUEUE_SIZE-1)
-        return 1;
-
-    while (xSemaphoreTake(queue->mutex, 100) != pdTRUE); // blockear hasta recibir control
-
-    int16_t last = queue->last + 1;
-
-    memcpy(queue->messages[last], src, length);
-    queue->priority[last] = priority;
-
-    queue->last = last;
-    queue->available = (queue->last >= 0);
-
-    xSemaphoreGive(queue->mutex); // devolver control
-    return 0;
-}
-
-/* Consumir elemento de la cola */
-static int consume(void* dst, size_t length, uint8_t* priority, queue_t* queue){
-    // Negar peticiones con valores nulos o buffers de menor capacidad al requerido
-    if (queue == NULL || (dst != NULL && length < MESSAGE_LENGTH))
-        return -1;
-    // Si no hay mensajes disponibles retorna de inmediato
-    if (queue->last < 0)
-        return 0;
-    
-    while (xSemaphoreTake(queue->mutex, 100) != pdTRUE); // blockear hasta recibir control
-
-    if (dst != NULL) memcpy(dst, queue->messages[0], strlen(queue->messages[0]) + 1);
-    if (priority != NULL) *priority = queue->priority[0];
-    for (int i = 0; i < QUEUE_SIZE; i++){
-        if (i < QUEUE_SIZE-1){
-            memcpy(queue->messages[i], queue->messages[i+1], MESSAGE_LENGTH);
-            queue->priority[i] = queue->priority[i+1];
-        } else {
-            memset(queue->messages[i], 0, MESSAGE_LENGTH);
-            queue->priority[i] = 0u;
-        }
+    uint64_t deadline = now_ms() + 3000;
+    while (!tx.complete && now_ms() < deadline) {
+        if (protocol_tx_poll(&uart, &tx, &packet) != PROTOCOL_OK) return -1;
     }
-    queue->last--;
-    queue->available = (queue->last >= 0);
-
-    xSemaphoreGive(queue->mutex); // devolver control
-    return 1;
+    return tx.complete && tx.valid ? 0 : -1;
 }
 
 // ------------------------------------[LCD]------------------------------------
@@ -286,77 +275,21 @@ static void protocol_task(void *arg){
             // << Remover condicion >>
             resync = false;
         }
-        // ---------------------------------------------------------------
-        /* Determinar LED activo y de control */
-        int active  = (state == 0) ? LED0 : LED1; // activo:  RX o TX
-        int control = (state == 0) ? LED1 : LED0; // control/debug: RX o TX
-        // ---------------------------------------------------------------
-        /* (0): RX state */
-        /* RX se encarga de recibir mensajes */
-        if (state == 0){
-            // << Actualizar LEDs de protocolo >>
-            board_gpio_write(active, GPIO_HIGH); // RX activo
-            board_gpio_write(control, GPIO_LOW); // control inactivo
-            // << Poll RX FSM >>
-            protocol_rx_state_t previous = rx.state;
-            protocol_rx_poll(&uart, &rx, &rx_packet);
-            if (rx.state != previous) local_last = get_time_ms(); // medir el tiempo al detectar actividad
-            // << Check RX status >>
-            if (rx.complete && rx.valid){
-                // Mensaje invalido (respuesta default)
-                char *response = unknown_msg;
-                tx_frame.relevance = 0u;
-                // Mensaje valido
-                // (Cargar buffer al frame)
-                protocol_set_buffer_to_frame(&rx_frame, rx.buffer, sizeof(rx.buffer));
-                // (Cargar mensaje/payload)
-                char *message = (char*) rx_frame.payload;
-                // (Revisar mensaje y prioridad)
-                if (rx_frame.relevance == 0u && strcmp(message, "PING") == 0) response = pong; // ping -> pong
-                else if (rx_frame.relevance >= ACCEPT_CRITERIA) { // mensajes prioritarios
-                    board_gpio_write(control, GPIO_HIGH); // señalar mensajes prioritarios
-                    while (append(message, rx_frame.length, rx_frame.relevance, &in) > 0);
-                }
-                // Definir respuesta
-                // [Cargar respuesta al frame]
-                int loaded = 0;
-                if (out.available)
-                    loaded = consume(tx_frame.payload, sizeof(tx_frame.payload), &tx_frame.relevance, &out); // consumir un mensaje
-                if (loaded < 1)
-                    memcpy(tx_frame.payload, response, strlen(response) + 1);
-                tx_frame.length = strlen((char*) tx_frame.payload) + 1; // incluir '\0'
-                // [Cargar frame al buffer]
-                protocol_set_frame_to_buffer(&tx_frame, tx.buffer, sizeof(tx.buffer));
-                // Transicion a TX
-                state = 1;
+        if (!rx.complete) continue;
+        if (rx.valid &&
+            protocol_set_buffer_to_frame(&frame, rx.buffer, sizeof(rx.buffer)) == PROTOCOL_OK &&
+            frame.version == PROTOCOL_VERSION && frame.length <= PROTOCOL_PAYLOAD_BYTES) {
+            int reply = fw_screen_handle(&app, (const char *)frame.payload,
+                frame.length, now_ms(), response, sizeof(response));
+            if (reply == 1) {
+                /* No unsolicited button TX: only responses to a host request.
+                 * A missing host ACK abandons this response after a bounded wait.
+                 */
+                fw_screen_reply_done(&app, send_response(response) == 0);
             }
         }
-        /* (1): TX state */
-        /* TX se encarga de enviar mensajes */
-        if (state == 1){
-            // << Actualizar LEDs de protocolo >>
-            board_gpio_write(active, GPIO_HIGH); // TX activo
-            board_gpio_write(control, GPIO_LOW); // control inactivo
-            // << Poll TX FSM >>
-            protocol_tx_state_t previous = tx.state;
-            protocol_tx_poll(&uart, &tx, &tx_packet);
-            if (tx.state != previous) local_last = get_time_ms(); // medir tiempo al detectar actividad
-            // << Check TX status >>
-            if (tx.complete && tx.valid) {
-                board_gpio_write(control, GPIO_HIGH); // señalar mensaje completo y valido
-                // Transicion a RX
-                state = 0;
-            }
-        }
-        // ---------------------------------------------------------------
-        /* Logica de desicronizacion */
-        uint64_t now = get_time_ms(); // obtener tiempo actual
-        if (now - local_last >= TIMEOUT_MS){
-            // Indicar resincronizacion
-            resync = true;
-            // Actualizar ultimo tiempo de actividad
-            local_last = now;
-        }
+        protocol_rx_init(&rx, &packet);
+        last_byte = now_ms();
     }
 }
 
@@ -449,13 +382,11 @@ void setup(void){
         in.priority[i] = 0u;
         memset(in.messages[i], 0, MESSAGE_LENGTH);
     }
-    // + Colas de mensajes para enviar
-    out.mutex = xSemaphoreCreateMutex();
-    out.available = false;
-    out.last = -1;
-    for (int i = 0; i < QUEUE_SIZE; i++){
-        out.priority[i] = 0u;
-        memset(out.messages[i], 0, MESSAGE_LENGTH);
+    button_queue = xQueueCreate(32, sizeof(uint8_t));
+    if (!button_queue) {
+        screen_board_deinit();
+        free(pixels);
+        return;
     }
     // + Temporizadores de alta resolucion
     start = get_time_ms();
@@ -519,75 +450,18 @@ void loop(void){
             buttons[i] = (!buttons[i] && btn_in[i] == GPIO_HIGH);
         last = now;
     }
-    // -------------------------------------------------
-    // Escritura de outputs
-    // -------------------------------------------------
-    // + Escritura en LEDs
-    // board_gpio_write(LED2, GPIO_LOW);
-    // board_gpio_write(LED3, GPIO_LOW);
-    // -------------------------------------------------
-    // Lectura de mensajes recibidos
-    // -------------------------------------------------
-    if (in.available){
-        if (consume(input, sizeof(input), NULL, &in) == 1){
-            // Definir campos esperados
-            JsonField fields[] = {
-                {.name = "command", .pair = { 0 }},
-                {.name = "action", .pair = { 0 }}
-            };
-            // Parsear objecto
-            if ( read_object(input, strlen(input), fields, COUNT(fields)) == JSON_PARSE_OK ){
-                // Leer valores
-                read_string(&fields[0], command, sizeof(command));
-                read_uint(&fields[1], &action, sizeof(action));
-                if (strcmp(command, "led") == 0){
-                    if (action == 0) {
-                        board_gpio_write(LED2, GPIO_HIGH);
-                        board_gpio_write(LED3, GPIO_LOW);
-                    } else if (action == 1) {
-                        board_gpio_write(LED2, GPIO_LOW);
-                        board_gpio_write(LED3, GPIO_HIGH);
-                    } else if (action == 2) {
-                        board_gpio_write(LED2, GPIO_LOW);
-                        board_gpio_write(LED3, GPIO_LOW);
-                    }
-                }
-                memset(command, 0, sizeof(command));
-            }
-            // Limpiar buffer
-            memset(input, 0, sizeof(input));
-        }
-    }
-    // -------------------------------------------------
-    // Escritura de eventos
-    // -------------------------------------------------
-    for (int i = 0; i < 4; i++){
-        if (buttons[i]){
-            // Contruir objeto
-            char* btn_event  = "button_pressed";
-            JsonString btn_event_str = {.string = btn_event, .length = strlen(btn_event)};
-
-            char* btn_action = get_key_action(i);
-            JsonString btn_action_str = {.string = btn_action, .length = strlen(btn_action)};
-
-            JsonPair pairs[] = {
-                {.name = "event", .value = &btn_event_str, .size = sizeof(btn_event_str), .type = JSON_STRING},
-                {.name = "action", .value = &btn_action_str, .size = sizeof(btn_action_str), .type = JSON_STRING}
-            };
-            JsonObject object = {.pairs = pairs, .count = COUNT(pairs)};
-
-            // Serializar objeto
-            size_t written = 0;
-            if (write_object(&object, output, sizeof(output), &written, true) == JSON_SERIALIZE_OK){
-                output[written] = '\0';
-                // Enviar objeto
-                while (append(output, strlen(output)+1, ACCEPT_CRITERIA+1, &out) > 0); // incluir '\0';
-            }
-            // Limpiar buffer
-            memset(output, 0, sizeof(output));
-            // Remover accion
-            buttons[i] = false;
-        }
+    TaskHandle_t button_handle = NULL;
+    if (ops.buttons_ready && xTaskCreate(button_task, "screen_buttons", 2048, NULL, 6, &button_handle) != pdPASS)
+        app.ops.buttons_ready = false;
+    /* A larger stack is required by JSON parsing and SPI/I2C operations. */
+    if (xTaskCreate(communication_task, "screen_comm", 12288, NULL, 5, NULL) != pdPASS) {
+        if (button_handle) vTaskDelete(button_handle);
+        uart_driver_delete(UART_NUM_0);
+        vQueueDelete(button_queue);
+        screen_board_deinit();
+        free(pixels);
+        app.pixels = NULL;
+        return;
     }
 }
 
