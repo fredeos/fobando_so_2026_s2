@@ -99,7 +99,7 @@
 #define I2C_MASTER_NUM    I2C_NUM_0    // puerto 0
 
 // + Dispositivos SPI
-#define SPI_HOST SPI2_HOST // SPI host 2
+#define TFT_SPI_HOST SPI2_HOST // SPI host 2
 #define SPI_CLOCK_SPEED 10u * 1000u * 1000u // frecuencia de reloj (10MHz)
 
 // + Configuracion de pantalla
@@ -415,7 +415,7 @@ void setup(void){
         .height = {.start = TFT_HSTART, .end = TFT_HEND},
     };
     spi_configs = (spi_device_configs_t){
-        .host_id = SPI_HOST,
+        .host_id = TFT_SPI_HOST,
         .gpio_mosi = MOSI,
         .gpio_miso = MISO,
         .gpio_sclk = SCK,

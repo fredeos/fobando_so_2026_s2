@@ -27,6 +27,20 @@ serial_errno_t serial_configure(void* _obj, void* _config){
     posix_serial_config_t* conf = (posix_serial_config_t*) _config;
 
     *dfd = -1;
+    // termios expects B* constants, not the numeric baud rate.
+    speed_t speed;
+    switch (conf->baudrate) {
+        case 1200:   speed = B1200;   break;
+        case 2400:   speed = B2400;   break;
+        case 4800:   speed = B4800;   break;
+        case 9600:   speed = B9600;   break;
+        case 19200:  speed = B19200;  break;
+        case 38400:  speed = B38400;  break;
+        case 57600:  speed = B57600;  break;
+        case 115200: speed = B115200; break;
+        case 230400: speed = B230400; break;
+        default: return SERIAL_INVALID_ARG;
+    }
     int fd = open(conf->device,  O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
         //perror("open");
@@ -42,8 +56,10 @@ serial_errno_t serial_configure(void* _obj, void* _config){
     }
 
     cfmakeraw(&tty);
-    cfsetispeed(&tty, conf->baudrate);
-    cfsetospeed(&tty, conf->baudrate);
+    if (cfsetispeed(&tty, speed) != 0 || cfsetospeed(&tty, speed) != 0) {
+        close(fd);
+        return SERIAL_FAILURE;
+    }
 
     tty.c_cflag |= CLOCAL | CREAD;
     tty.c_cflag &= ~CSTOPB;
