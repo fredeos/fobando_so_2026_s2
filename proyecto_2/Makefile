@@ -267,3 +267,59 @@ $(OUT_DIR)/distributed: $(DISTRIBUTED_OBJS)
 .PHONY: json-demo
 json-demo: client-build
 	@"$(CLIENT_OUT)" --json-demo
+
+# =============================================================================
+# Imported Linux driver and host libraries (firmware rules above are preserved)
+# =============================================================================
+KDIR ?= /lib/modules/$(shell uname -r)/build
+SCREEN_LIB_OUT := $(OUT_DIR)/libscreen.a
+SCREEN_DRIVER_OUT := $(OUT_DIR)/libscreen_driver.a
+SCREEN_DRIVER_OBJECTS := $(BUILD_DIR)/driver/screen_driver.o \
+    $(BUILD_DIR)/serial/serial.o $(BUILD_DIR)/common/protocol/protocol_misc.o \
+    $(BUILD_DIR)/common/protocol/protocol_tx.o $(BUILD_DIR)/common/protocol/protocol_rx.o \
+    $(BUILD_DIR)/common/conversion.o $(BUILD_DIR)/common/json/json_parse.o \
+    $(BUILD_DIR)/common/json/json_parse_utils.o $(BUILD_DIR)/third_party/coreJSON/core_json.o
+SCREEN_PUBLIC_OBJECT := $(BUILD_DIR)/screen/screen.o
+-include $(SCREEN_DRIVER_OBJECTS:.o=.d) $(SCREEN_PUBLIC_OBJECT:.o=.d) $(BUILD_DIR)/driver/screen_driver_demo.d
+
+.PHONY: screen-kernel-build screen-kernel-info screen-kernel-ping screen-driver-library screen-library screen-driver-demo
+screen-kernel-build:
+	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel/esp_screen" MO="$(CURDIR)/$(BUILD_DIR)/esp-screen-kernel" modules
+
+screen-kernel-info:
+	@mkdir -p "$(OUT_DIR)"
+	$(CC) $(CFLAGS) tools/esp_screen_info.c -o "$(OUT_DIR)/esp-screen-info"
+
+screen-kernel-ping:
+	@mkdir -p "$(OUT_DIR)"
+	$(CC) $(CFLAGS) tools/esp_screen_ping.c -o "$(OUT_DIR)/esp-screen-ping"
+
+screen-driver-library: $(SCREEN_DRIVER_OBJECTS)
+	@mkdir -p "$(OUT_DIR)"
+	ar rcs $(SCREEN_DRIVER_OUT) $(SCREEN_DRIVER_OBJECTS)
+
+screen-library: $(SCREEN_PUBLIC_OBJECT) screen-driver-library
+	ar rcs $(SCREEN_LIB_OUT) $(SCREEN_PUBLIC_OBJECT) $(SCREEN_DRIVER_OBJECTS)
+
+screen-driver-demo: $(BUILD_DIR)/driver/screen_driver_demo.o screen-driver-library
+	$(CC) $(CFLAGS) $(BUILD_DIR)/driver/screen_driver_demo.o -L$(OUT_DIR) -lscreen_driver -o $(OUT_DIR)/screen-driver-demo
+
+.PHONY: screen-protocol-test screen-library-test
+screen-protocol-test:
+	@mkdir -p "$(BUILD_DIR)/tests"
+	$(CC) $(CFLAGS) -Ikernel/esp_screen -fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/esp_screen_protocol_test.c kernel/esp_screen/protocol.c \
+		src/common/protocol/protocol_misc.c src/common/conversion.c \
+		-o "$(BUILD_DIR)/tests/esp-screen-protocol-test"
+	"$(BUILD_DIR)/tests/esp-screen-protocol-test"
+
+screen-library-test: screen-library
+	@mkdir -p "$(BUILD_DIR)/tests"
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/screen_library_test.c src/screen/screen.c src/driver/screen_driver.c \
+		src/serial/serial.c src/common/protocol/protocol_misc.c \
+		src/common/protocol/protocol_tx.c src/common/protocol/protocol_rx.c \
+		src/common/conversion.c src/common/json/json_parse.c \
+		src/common/json/json_parse_utils.c third_party/coreJSON/core_json.c \
+		-Wl,--wrap=open,--wrap=close,--wrap=ioctl -o "$(BUILD_DIR)/tests/screen-library-test"
+	"$(BUILD_DIR)/tests/screen-library-test"
