@@ -36,6 +36,7 @@
 
 #include "controllers/hd44780u.h" // controlador de pantalla LCD
 #include "controllers/st7735s.h"  // controlador de pantalla OLED
+#include "adapters/screen_transfer.h"
 
 // + Librerias
 #include "freertos/FreeRTOS.h" // FreeRTOS
@@ -91,6 +92,8 @@
 // + Restricciones de tiempo
 #define DEBOUNCE_MS 250u  // 250 ms
 #define TIMEOUT_MS  1000u // 1000 ms (1s)
+#define IMAGE_TIMEOUT_MS 5000u
+#define PROTOCOL_TASK_STACK_BYTES 4096u
 
 // + Dispositivos I2C
 #define LCD_I2C_ADDRESS   0x27u // direccion del dispositivo
@@ -105,8 +108,8 @@
 // + Configuracion de pantalla
 #define TFT_RGB_MODE PIXEL_RGB666 /* configuracion de color*/
 
-#define TFT_WIDTH  128u /* ancho */
-#define TFT_HEIGHT 160u /* alto */
+#define TFT_WIDTH  SCREEN_IMAGE_WIDTH /* ancho */
+#define TFT_HEIGHT SCREEN_IMAGE_HEIGHT /* alto */
 
 #define TFT_WSTART 0u /* borde derecho */
 #define TFT_HSTART 0u /* borde inferior */
@@ -180,6 +183,11 @@ char command[24] = { 0 };
 
 // + Buffer de imagen
 uint8_t image[TFT_WIDTH*TFT_HEIGHT*3] = { 0 };
+static screen_transfer_t image_transfer;
+
+static int draw_received_image(void *device, uint8_t *rgb, size_t length){
+    return st7735s_draw(device, rgb, length);
+}
 
 // =================================================================================
 // Definiciones
@@ -276,6 +284,7 @@ static void protocol_task(void *arg){
     // << Loop de protocolo >>
     int state  = 0;  // estado de FSM
     while (1){
+        screen_transfer_expire(&image_transfer, get_time_ms());
         // ---------------------------------------------------------------
         /* Intento de sincronizacion */
         if (resync){
@@ -303,30 +312,50 @@ static void protocol_task(void *arg){
             if (rx.state != previous) local_last = get_time_ms(); // medir el tiempo al detectar actividad
             // << Check RX status >>
             if (rx.complete && rx.valid){
-                // Mensaje invalido (respuesta default)
-                char *response = unknown_msg;
-                tx_frame.relevance = 0u;
-                // Mensaje valido
-                // (Cargar buffer al frame)
                 protocol_set_buffer_to_frame(&rx_frame, rx.buffer, sizeof(rx.buffer));
-                // (Cargar mensaje/payload)
-                char *message = (char*) rx_frame.payload;
-                // (Revisar mensaje y prioridad)
-                if (rx_frame.relevance == 0u && strcmp(message, "PING") == 0) response = pong; // ping -> pong
-                else if (rx_frame.relevance >= ACCEPT_CRITERIA) { // mensajes prioritarios
-                    board_gpio_write(control, GPIO_HIGH); // señalar mensajes prioritarios
-                    while (append(message, rx_frame.length, rx_frame.relevance, &in) > 0)
-                        vTaskDelay(1); // permitir avanzar al consumidor y a las tareas idle
+                if (rx_frame.version != PROTOCOL_VERSION || rx_frame.length == 0 ||
+                    rx_frame.length > sizeof(rx_frame.payload)) {
+                    protocol_rx_init(&rx, &rx_packet);
+                    continue;
                 }
-                // Definir respuesta
-                // [Cargar respuesta al frame]
-                int loaded = 0;
-                if (out.available)
-                    loaded = consume(tx_frame.payload, sizeof(tx_frame.payload), &tx_frame.relevance, &out); // consumir un mensaje
-                if (loaded < 1)
-                    memcpy(tx_frame.payload, response, strlen(response) + 1);
-                tx_frame.length = strlen((char*) tx_frame.payload) + 1; // incluir '\0'
-                // [Cargar frame al buffer]
+                memset(&tx_frame, 0, sizeof(tx_frame));
+                char *message = (char*) rx_frame.payload;
+                bool is_ping = rx_frame.relevance == 0u && rx_frame.length >= sizeof("PING") &&
+                    memcmp(message, "PING", sizeof("PING")) == 0;
+                size_t reply_length = 0;
+                screen_transfer_result_t handled = is_ping ? SCREEN_TRANSFER_UNHANDLED :
+                    screen_transfer_process(&image_transfer, rx_frame.payload, rx_frame.length,
+                        get_time_ms(), tx_frame.payload, sizeof(tx_frame.payload), &reply_length);
+                if (handled == SCREEN_TRANSFER_WAIT || handled == SCREEN_TRANSFER_ERROR) {
+                    protocol_rx_init(&rx, &rx_packet);
+                    local_last = get_time_ms();
+                    continue;
+                }
+                if (handled == SCREEN_TRANSFER_REPLY) {
+                    tx_frame.length = (uint32_t)reply_length;
+                    tx_frame.relevance = rx_frame.relevance;
+                } else {
+                    // Los mensajes antiguos siguen usando sus colas de texto.
+                    if (!is_ping && rx_frame.relevance >= ACCEPT_CRITERIA) {
+                        size_t length = rx_frame.length;
+                        const uint8_t *nul = memchr(rx_frame.payload, 0, length);
+                        if (nul) length = (size_t)(nul - rx_frame.payload);
+                        if (length < MESSAGE_LENGTH) {
+                            rx_frame.payload[length] = 0;
+                            while (append(message, length + 1, rx_frame.relevance, &in) > 0)
+                                vTaskDelay(1);
+                        }
+                    }
+                    int loaded = 0;
+                    if (!is_ping && out.available)
+                        loaded = consume(tx_frame.payload, sizeof(tx_frame.payload), &tx_frame.relevance, &out);
+                    const char *response = is_ping ? pong : unknown_msg;
+                    if (loaded < 1) memcpy(tx_frame.payload, response, strlen(response) + 1);
+                    tx_frame.length = strlen((char*)tx_frame.payload) + 1;
+                }
+                // El dibujo puede tardar mas que el plazo de inactividad UART.
+                local_last = get_time_ms();
+                protocol_tx_init(&tx, &tx_packet);
                 protocol_set_frame_to_buffer(&tx_frame, tx.buffer, sizeof(tx.buffer));
                 // Transicion a TX
                 state = 1;
@@ -496,7 +525,9 @@ void setup(void){
     hd44780u_write(&lcd, "Hola");
     // + Inicializar tarea de protocolo
     /* Una vez inicializados ambos dispositivos */
-    xTaskCreate(protocol_task, "protocol_task", 1024, NULL, 2, NULL);
+    SETUP (!screen_transfer_init(&image_transfer, image, sizeof(image), IMAGE_TIMEOUT_MS,
+        draw_received_image, &oled));
+    SETUP (xTaskCreate(protocol_task, "protocol_task", PROTOCOL_TASK_STACK_BYTES, NULL, 2, NULL) != pdPASS);
 }
 
 // Arduino-style loop function

@@ -329,12 +329,15 @@ screen-library-test: screen-library
 .PHONY: screen-firmware-link-test
 screen-firmware-link-test:
 	python3 tests/extract_firmware_protocol_task.py
-	$(CC) $(CFLAGS) -Itests/stubs -I$(ESP_SRC)/main/serial -Ikernel/esp_screen -Ibuild/tests \
+	$(CC) $(CFLAGS) -Itests/stubs -I$(ESP_SRC)/main/serial -I$(ESP_SRC)/main/adapters -Ikernel/esp_screen -Ibuild/tests \
 		-fsanitize=address,undefined -fno-omit-frame-pointer \
 		tests/esp_screen_firmware_link_test.c $(ESP_SRC)/main/serial/serial.c \
+		$(ESP_SRC)/main/adapters/screen_receiver.c $(ESP_SRC)/main/adapters/screen_transfer.c \
 		kernel/esp_screen/protocol.c src/common/protocol/protocol_tx.c \
 		src/common/protocol/protocol_rx.c src/common/protocol/protocol_misc.c \
-		src/common/conversion.c -o "$(BUILD_DIR)/tests/esp-screen-firmware-link-test"
+		src/common/conversion.c src/driver/screen_driver.c \
+		src/common/json/json_parse.c src/common/json/json_parse_utils.c third_party/coreJSON/core_json.c \
+		-Wl,--wrap=open,--wrap=close,--wrap=ioctl -o "$(BUILD_DIR)/tests/esp-screen-firmware-link-test"
 	@for fragment in 1 2 7 32 64 256; do \
 		for idle in 0 100 2000; do \
 			"$(BUILD_DIR)/tests/esp-screen-firmware-link-test" $$fragment $$idle || exit $$?; \
@@ -355,3 +358,22 @@ screen-receiver-test: screen-driver-library
 		$(SCREEN_DRIVER_OUT) -Wl,--wrap=open,--wrap=close,--wrap=ioctl \
 		-o "$(BUILD_DIR)/tests/screen-receiver-test"
 	"$(BUILD_DIR)/tests/screen-receiver-test"
+
+.PHONY: screen-panel-test
+screen-panel-test:
+	@mkdir -p "$(BUILD_DIR)/tests"
+	$(CC) $(CFLAGS) -Werror -Itests/stubs -I$(ESP_SRC)/main \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/st7735s_draw_test.c $(ESP_SRC)/main/controllers/st7735s.c \
+		-o "$(BUILD_DIR)/tests/st7735s-draw-test"
+	"$(BUILD_DIR)/tests/st7735s-draw-test"
+
+.PHONY: screen-transfer-test
+screen-transfer-test: screen-driver-library
+	@mkdir -p "$(BUILD_DIR)/tests"
+	$(CC) $(CFLAGS) -Werror -I$(ESP_SRC)/main/adapters \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/screen_transfer_test.c $(ESP_SRC)/main/adapters/screen_receiver.c \
+		$(ESP_SRC)/main/adapters/screen_transfer.c $(SCREEN_DRIVER_OUT) \
+		-o "$(BUILD_DIR)/tests/screen-transfer-test"
+	"$(BUILD_DIR)/tests/screen-transfer-test"

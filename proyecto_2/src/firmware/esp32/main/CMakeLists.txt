@@ -12,6 +12,8 @@ idf_component_register(
     SRCS 
         # Main prorgram
         "main.c"
+        "adapters/screen_receiver.c"
+        "adapters/screen_transfer.c"
         # Sources
         ${COMMON_SOURCES}
         "gpio/gpio.c"
