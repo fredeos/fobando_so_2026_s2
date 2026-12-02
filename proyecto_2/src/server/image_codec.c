@@ -87,6 +87,16 @@ int image_decode(const uint8_t *data, size_t size, uint8_t **out, uint32_t *w, u
     }
     if (size >= 2 && data[0] == 0xff && data[1] == 0xd8)
         return decode_jpeg(data, size, out, w, h);
+    return image_decode_png(data,size,3,out,w,h);
+}
+
+int image_decode_png(const uint8_t *data, size_t size, unsigned channels,
+    uint8_t **out, uint32_t *w, uint32_t *h) {
+    if (!out || !w || !h) { errno=EINVAL; return -1; }
+    *out=NULL; *w=0; *h=0;
+    if (!data || !size || size>TCP_MAX_PAYLOAD || (channels!=1 && channels!=3)) {
+        errno=EINVAL; return -1;
+    }
     png_image image = {0};
     image.version = PNG_IMAGE_VERSION;
     if (!png_image_begin_read_from_memory(&image, data, size)) {
@@ -99,7 +109,7 @@ int image_decode(const uint8_t *data, size_t size, uint8_t **out, uint32_t *w, u
         errno = EMSGSIZE;
         return -1;
     }
-    image.format = PNG_FORMAT_BGR; // Los workers reciben pixeles BGR, no objetos ni archivos PNG.
+    image.format = channels == 3 ? PNG_FORMAT_BGR : PNG_FORMAT_GRAY;
     uint8_t *pixels = malloc(PNG_IMAGE_SIZE(image)); // Reserva solo despues de validar las dimensiones del PNG.
     if (!pixels) {
         png_image_free(&image);

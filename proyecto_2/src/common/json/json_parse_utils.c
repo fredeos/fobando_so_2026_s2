@@ -229,30 +229,15 @@ JsonParseResult read_string(
     if (field == NULL || string == NULL || capacity == 0u)
         return JSON_PARSE_INVALID_ARGUMENT;
 
-    const char* text = field->pair.value;
+    if (field->pair.jsonType != JSONString || field->pair.value == NULL)
+        return JSON_PARSE_INVALID_SCHEMA;
+
     size_t length = field->pair.valueLength;
+    if (length >= capacity)
+        return JSON_PARSE_TOO_LARGE;
 
-    if (text == NULL || length == 0u)
-        return JSON_PARSE_INVALID_SCHEMA;
-
-    size_t start = 0u;
-
-    while (start < capacity &&
-           (text[start] == ' ' || text[start] == '\t' ||
-            text[start] == '\r' || text[start] == '\n')) {
-        ++start;
-    }
-
-    if (start == length)
-        return JSON_PARSE_INVALID_SCHEMA;
-
-    for (size_t i = 0; i < capacity; i++){
-        char c = text[start++];
-        if (start <= length)
-            string[i] = c;
-        else
-            break;
-    }
-
+    /* La vista JSON no incluye NUL; reservarlo sin leer fuera del valor. */
+    memcpy(string, field->pair.value, length);
+    string[length] = '\0';
     return JSON_PARSE_OK;
 }

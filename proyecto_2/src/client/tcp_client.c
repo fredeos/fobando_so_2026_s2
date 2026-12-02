@@ -1,4 +1,5 @@
 #include "client/header.h"
+#include "client/image_request.h"
 #include "common/tcp.h"
 #include "common/image_job.h"
 #include "filters/filters.h"
@@ -149,6 +150,94 @@ cleanup: {
 }
     return result;
 }
+static int request_image(const char *host, uint16_t port, const char *path,
+    const image_job *job, int legacy, tcp_message *response) {
+    uint8_t key[CRYPTO_KEY_SIZE] = {0}, *image = NULL;
+    size_t image_size = 0;
+    int fd = -1, result = -1;
+    if (crypto_load_key(key) < 0) { // Rechaza una clave ausente o mal formada antes de conectarse.
+        fprintf(stderr, "DIPS_AES_KEY debe contener 64 digitos hexadecimales.\n");
+        goto cleanup;
+    }
+    if (read_image(path, &image, &image_size) < 0) {
+        perror("Lectura imagen (1 byte a 8 MiB)");
+        goto cleanup;
+    }
+    fd = tcp_connect(host, port); // Abre la conexion IPv4 con el coordinador del cluster.
+    if (fd < 0) {
+        perror("Conexion IPv4");
+        goto cleanup;
+    }
+    struct timeval timeout = {120, 0}; // Limita la espera ante un servidor que deja de responder.
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0) {
+        perror("Timeout TCP");
+        goto cleanup;
+    }
+    if (!legacy) {
+        uint8_t request[IMAGE_JOB_HEADER_SIZE];
+        if (image_job_encode(job, request) < 0 || // Prepara primero los parametros del procesamiento solicitado.
+            tcp_send_message(fd, key, TCP_MESSAGE_PROCESS, request, sizeof(request)) < 0) {
+            perror("Solicitud TCP");
+            goto cleanup;
+        }
+    }
+    if (tcp_send_message(fd, key, TCP_MESSAGE_IMAGE, image, image_size) < 0) { // Envia el archivo binario dentro de una trama AES-GCM.
+        perror("Envio imagen");
+        goto cleanup;
+    }
+    if (tcp_recv_message(fd, key, response) < 0) { // Recibe el PNG de vuelta y verifica su autenticidad.
+        perror("Recepcion/autenticacion resultado");
+        goto cleanup;
+    }
+    if (response->type == TCP_MESSAGE_ERROR) { // Distingue un rechazo del servidor de un resultado valido.
+        fprintf(stderr, "Error del servidor: ");
+        for (uint32_t i = 0; i < response->payload_size && i < 512; ++i) {
+            unsigned c = response->payload[i];
+            fputc(c >= 32 && c <= 126 ? (int)c : '?', stderr);
+        }
+        fputc('\n', stderr);
+        errno = EREMOTEIO;
+        goto cleanup;
+    }
+    result = 0;
+cleanup:;
+    int saved = errno;
+    if (result < 0) tcp_message_free(response);
+    tcp_close(&fd);
+    crypto_clear(image, image_size);
+    free(image);
+    crypto_clear(key, sizeof(key));
+    errno = saved;
+    return result;
+}
+
+static int result_valid(const tcp_message *response, const image_job *job) {
+    const uint8_t signature[] = {137,80,78,71,13,10,26,10};
+    if (response->type != TCP_MESSAGE_RESULT || response->payload_size < 33 ||
+        memcmp(response->payload,signature,8) || memcmp(response->payload+12,"IHDR",4))
+        return 0;
+    uint32_t width, height;
+    memcpy(&width,response->payload+16,4);
+    memcpy(&height,response->payload+20,4);
+    width=ntohl(width); height=ntohl(height);
+    return image_dimensions_valid(width,height) &&
+        (!job->width || (job->width==width && job->height==height));
+}
+
+int client_process_image(const char *host, uint16_t port, const char *path,
+    const image_job *job, tcp_message *response) {
+    if (!host || !port || !path || !response || response->payload ||
+        image_job_valid(job,1)<0) { errno=EINVAL; return -1; }
+    if (request_image(host,port,path,job,0,response)<0) return -1;
+    if (!result_valid(response,job)) {
+        tcp_message_free(response);
+        errno=EPROTO;
+        return -1;
+    }
+    return 0;
+}
+
 int tcp_client_run(int argc, char **argv) {
     image_job job = {FILTER_BLUR, 0, 0, 16, 0, 1, 2}; // Valores por defecto: blur, tamano original y bloques de 16 filas.
     const char *output = "output/processed.png";
@@ -209,54 +298,9 @@ int tcp_client_run(int argc, char **argv) {
                 argv[0]);
         return EXIT_FAILURE;
     }
-    uint8_t key[CRYPTO_KEY_SIZE] = {0}, *image = NULL;
-    size_t image_size = 0;
-    int fd = -1, result = EXIT_FAILURE;
     tcp_message response = {0};
-    if (crypto_load_key(key) < 0) { // Rechaza una clave ausente o mal formada antes de conectarse.
-        fprintf(stderr, "DIPS_AES_KEY debe contener 64 digitos hexadecimales.\n");
-        goto cleanup;
-    }
-    if (read_image(argv[3], &image, &image_size) < 0) {
-        perror("Lectura imagen (1 byte a 8 MiB)");
-        goto cleanup;
-    }
-    fd = tcp_connect(argv[1], port); // Abre la conexion IPv4 con el coordinador del cluster.
-    if (fd < 0) {
-        perror("Conexion IPv4");
-        goto cleanup;
-    }
-    struct timeval timeout = {120, 0}; // Limita la espera ante un servidor que deja de responder.
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0) {
-        perror("Timeout TCP");
-        goto cleanup;
-    }
-    if (!legacy) {
-        uint8_t request[IMAGE_JOB_HEADER_SIZE];
-        if (image_job_encode(&job, request) < 0 || // Prepara primero los parametros del procesamiento solicitado.
-            tcp_send_message(fd, key, TCP_MESSAGE_PROCESS, request, sizeof(request)) < 0) {
-            perror("Solicitud TCP");
-            goto cleanup;
-        }
-    }
-    if (tcp_send_message(fd, key, TCP_MESSAGE_IMAGE, image, image_size) < 0) { // Envia el archivo binario dentro de una trama AES-GCM.
-        perror("Envio imagen");
-        goto cleanup;
-    }
-    if (tcp_recv_message(fd, key, &response) < 0) { // Recibe el PNG de vuelta y verifica su autenticidad.
-        perror("Recepcion/autenticacion resultado");
-        goto cleanup;
-    }
-    if (response.type == TCP_MESSAGE_ERROR) { // Distingue un rechazo del servidor de un resultado valido.
-        fprintf(stderr, "Error del servidor: ");
-        for (uint32_t i = 0; i < response.payload_size && i < 512; ++i) {
-            unsigned c = response.payload[i];
-            fputc(c >= 32 && c <= 126 ? (int)c : '?', stderr);
-        }
-        fputc('\n', stderr);
-        goto cleanup;
-    }
+    int result = EXIT_FAILURE;
+    if (request_image(argv[1],port,argv[3],&job,legacy,&response)<0) return result;
     if (legacy) {
         const uint8_t ack[] = {0x4f, 0x4b};
         if (response.type != TCP_MESSAGE_ACK || response.payload_size != 2 ||
@@ -264,23 +308,10 @@ int tcp_client_run(int argc, char **argv) {
             fprintf(stderr, "ACK inesperado\n");
             goto cleanup;
         }
-        printf("Exito: imagen de %zu bytes enviada y ACK autenticado.\n", image_size);
+        printf("Exito: imagen enviada y ACK autenticado.\n");
     } else {
-        const uint8_t signature[] = {137, 80, 78, 71, 13, 10, 26, 10}; // Firma binaria del formato PNG que debe devolver el cluster.
-        if (response.type != TCP_MESSAGE_RESULT || response.payload_size < 33 ||
-            memcmp(response.payload, signature, 8) != 0 ||
-            memcmp(response.payload + 12, "IHDR", 4) != 0) {
-            fprintf(stderr, "Resultado PNG inesperado\n");
-            goto cleanup;
-        }
-        uint32_t width, height;
-        memcpy(&width, response.payload + 16, 4);
-        memcpy(&height, response.payload + 20, 4);
-        width = ntohl(width);
-        height = ntohl(height);
-        if (!image_dimensions_valid(width, height) || // Comprueba que la resolucion recibida coincide con lo solicitado.
-            (job.width && (job.width != width || job.height != height))) {
-            fprintf(stderr, "Dimensiones PNG inesperadas\n");
+        if (!result_valid(&response,&job)) {
+            fprintf(stderr,"Resultado PNG o dimensiones inesperadas\n");
             goto cleanup;
         }
         if (save_result(output, argv[3], response.payload, response.payload_size) < 0) { // Guarda en el cliente solo despues de autenticar y validar el PNG.
@@ -292,9 +323,5 @@ int tcp_client_run(int argc, char **argv) {
     result = EXIT_SUCCESS;
 cleanup:
     tcp_message_free(&response);
-    tcp_close(&fd);
-    crypto_clear(image, image_size);
-    free(image);
-    crypto_clear(key, sizeof(key)); // Borra la copia local de la clave antes de terminar.
     return result;
 }

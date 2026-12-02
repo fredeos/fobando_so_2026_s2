@@ -156,10 +156,10 @@ server-release:
 # =============================================================================
 .PHONY: client-build client-debug client-release
 
-client-build: $(CLIENT_OBJS)
+client-build: $(CLIENT_OBJS) $(BUILD_DIR)/server/image_codec.o screen-library
 	$(MAKE) dirs
 	@mkdir -p $(dir ${CLIENT_OUT}) $(dir ${CLIENT_BUILD})
-	$(CC) $(CFLAGS) $^ -o $(CLIENT_OUT) $(LDLIBS)
+	$(CC) $(CFLAGS) $(CLIENT_OBJS) $(BUILD_DIR)/server/image_codec.o $(SCREEN_LIB_OUT) -o $(CLIENT_OUT) $(LDLIBS) -lpng -ljpeg
 
 client-debug:
 	$(MAKE) MODE=debug client-build
@@ -402,3 +402,42 @@ screen-buttons-test: screen-driver-library
 
 screen-buttons-demo: screen-library
 	$(CC) $(CFLAGS) tools/screen_buttons_demo.c $(SCREEN_LIB_OUT) -o "$(OUT_DIR)/screen-buttons-demo"
+
+.PHONY: client-menu-test client-screen-test-build
+client-menu-test:
+	@mkdir -p "$(BUILD_DIR)/tests"
+	$(CC) $(CFLAGS) -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/client_menu_test.c src/client/image_menu.c src/client/image_catalog.c \
+		-o "$(BUILD_DIR)/tests/client-menu-test"
+	"$(BUILD_DIR)/tests/client-menu-test"
+
+client-screen-test-build:
+	@mkdir -p "$(BUILD_DIR)/tests"
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/client_screen_integration_test.c src/client/screen_client.c \
+		src/client/image_transform.c \
+		src/client/image_menu.c src/client/image_catalog.c src/client/tcp_client.c \
+		src/server/image_codec.c src/common/tcp.c src/common/crypto.c src/common/image_job.c \
+		src/image-filters/filters.c src/common/json/json_parse.c src/common/json/json_parse_utils.c \
+		third_party/coreJSON/core_json.c -o "$(BUILD_DIR)/tests/client-screen-integration-test" \
+		-lpng -ljpeg -lcrypto -lm
+
+.PHONY: client-screen-test
+client-screen-test: client-screen-test-build client-build server-build
+	python3 tests/run_client_screen_integration.py
+
+.PHONY: json-string-test
+json-string-test:
+	@mkdir -p "$(BUILD_DIR)/tests"
+	$(CC) $(CFLAGS) -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/json_string_test.c src/common/json/json_parse_utils.c \
+		-o "$(BUILD_DIR)/tests/json-string-test"
+	"$(BUILD_DIR)/tests/json-string-test"
+
+.PHONY: client-image-transform-test
+client-image-transform-test:
+	@mkdir -p "$(BUILD_DIR)/tests"
+	$(CC) $(CFLAGS) -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/client_image_transform_test.c src/client/image_transform.c \
+		-o "$(BUILD_DIR)/tests/client-image-transform-test"
+	"$(BUILD_DIR)/tests/client-image-transform-test"

@@ -159,6 +159,7 @@ JsonParseResult read_bool(
     bool *value
 );
 
+/* Copia la vista literal y agrega NUL; no elimina espacios ni decodifica escapes. */
 JsonParseResult read_string(
     const JsonField *field,
     char *string,

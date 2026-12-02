@@ -13,6 +13,7 @@
 // + Modulos
 #include "common/json.h"
 #include "client/header.h"
+#include "client/image_menu.h"
 
 #include "client/protocol/worker.h"
 
@@ -64,6 +65,9 @@
 } while (0)
 
 int main(int argc, char *argv[]){
+
+    if (argc >= 2 && strcmp(argv[1], "--screen") == 0)
+        return screen_client_run(argc, argv);
 
     if (argc >= 4) {
         return tcp_client_run(argc, argv);
