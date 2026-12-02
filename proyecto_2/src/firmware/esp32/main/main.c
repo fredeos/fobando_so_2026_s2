@@ -38,6 +38,7 @@
 #include "controllers/st7735s.h"  // controlador de pantalla OLED
 #include "adapters/screen_transfer.h"
 #include "adapters/screen_lcd.h"
+#include "adapters/screen_buttons.h"
 
 // + Librerias
 #include "freertos/FreeRTOS.h" // FreeRTOS
@@ -55,7 +56,7 @@
 #define LED3 13 // debug 1
 
 // + Botones
-/* NOTA: en ESP32 los botones manejan logica invertida/negada */
+/* Se conserva la deteccion HIGH y el pull-down del controlador GPIO. */
 #define BTN0 32 // alternar
 #define BTN1 25 // anterior
 #define BTN2 27 // siguiente
@@ -91,7 +92,6 @@
 #define ACCEPT_CRITERIA  1u
 
 // + Restricciones de tiempo
-#define DEBOUNCE_MS 250u  // 250 ms
 #define TIMEOUT_MS  1000u // 1000 ms (1s)
 #define IMAGE_TIMEOUT_MS 5000u
 #define PROTOCOL_TASK_STACK_BYTES 4096u
@@ -124,12 +124,10 @@
 // + Setup de dispositivos
 bool SETUP_FAILURE = false;
 
-// + Temporizadores
-uint64_t last, start;
-
 // + Inputs de botones
 gpio_level_t btn_in[4] = { 0 };
-bool buttons [4] = { 0 };
+static screen_buttons_t button_events;
+static SemaphoreHandle_t button_mutex;
 
 // + Objeto de UART serial
 esp32_uart_t uart;
@@ -168,7 +166,6 @@ typedef struct {
 } queue_t;
 
 queue_t in;  // cola de mensajes recibidos
-queue_t out; // cola de mensajes por enviar
 
 // + Mensajes genericos
 char* unknown_msg = "ESP32 didn't understand message";
@@ -177,7 +174,6 @@ char* pong = "PONG from ESP32";
 // + Buffers de loop()
 // [Mensajes JSON]
 char input [MESSAGE_LENGTH] = { 0 };
-char output[MESSAGE_LENGTH] = { 0 };
 // [Campos JSON recibidos]
 uint8_t action = 0u;
 char command[24] = { 0 };
@@ -269,15 +265,13 @@ static int consume(void* dst, size_t length, uint8_t* priority, queue_t* queue){
 
 // ------------------------------------[Misc]------------------------------------
 
-/* Obtener la accion del boton presionado */
-static char* get_key_action(int button){
-    switch (button){
-        case 0: return "switch";
-        case 1: return "prev";
-        case 2: return "next";
-        case 3: return "confirm";
-    }
-    return "not_binded";
+/* Proteger la cola compartida entre main y la tarea UART. */
+static int poll_received_buttons(const uint8_t *json, size_t length,
+    uint8_t *reply, size_t capacity, size_t *reply_length){
+    xSemaphoreTake(button_mutex, portMAX_DELAY);
+    int result = screen_buttons_process(&button_events, json, length, reply, capacity, reply_length);
+    xSemaphoreGive(button_mutex);
+    return result;
 }
 
 // =================================================================================
@@ -341,6 +335,12 @@ static void protocol_task(void *arg){
                     if (lcd_result == SCREEN_LCD_REPLY) handled = SCREEN_TRANSFER_REPLY;
                     else if (lcd_result == SCREEN_LCD_ERROR) handled = SCREEN_TRANSFER_ERROR;
                 }
+                if (!is_ping && handled == SCREEN_TRANSFER_UNHANDLED) {
+                    int events_result = poll_received_buttons(rx_frame.payload, rx_frame.length,
+                        tx_frame.payload, sizeof(tx_frame.payload), &reply_length);
+                    if (events_result > 0) handled = SCREEN_TRANSFER_REPLY;
+                    else if (events_result < 0) handled = SCREEN_TRANSFER_ERROR;
+                }
                 if (handled == SCREEN_TRANSFER_WAIT || handled == SCREEN_TRANSFER_ERROR) {
                     protocol_rx_init(&rx, &rx_packet);
                     local_last = get_time_ms();
@@ -361,11 +361,8 @@ static void protocol_task(void *arg){
                                 vTaskDelay(1);
                         }
                     }
-                    int loaded = 0;
-                    if (!is_ping && out.available)
-                        loaded = consume(tx_frame.payload, sizeof(tx_frame.payload), &tx_frame.relevance, &out);
                     const char *response = is_ping ? pong : unknown_msg;
-                    if (loaded < 1) memcpy(tx_frame.payload, response, strlen(response) + 1);
+                    memcpy(tx_frame.payload, response, strlen(response) + 1);
                     tx_frame.length = strlen((char*)tx_frame.payload) + 1;
                 }
                 // El dibujo puede tardar mas que el plazo de inactividad UART.
@@ -494,17 +491,8 @@ void setup(void){
         in.priority[i] = 0u;
         memset(in.messages[i], 0, MESSAGE_LENGTH);
     }
-    // + Colas de mensajes para enviar
-    out.mutex = xSemaphoreCreateMutex();
-    out.available = false;
-    out.last = -1;
-    for (int i = 0; i < QUEUE_SIZE; i++){
-        out.priority[i] = 0u;
-        memset(out.messages[i], 0, MESSAGE_LENGTH);
-    }
-    // + Temporizadores de alta resolucion
-    start = get_time_ms();
-    last = start;
+    button_mutex = xSemaphoreCreateMutex();
+    SETUP (button_mutex == NULL);
     // -------------------------------------------------
     // Configuracion de estimulos iniciales
     // -------------------------------------------------
@@ -560,12 +548,12 @@ void loop(void){
     board_gpio_read(BTN1, &btn_in[1]);
     board_gpio_read(BTN2, &btn_in[2]);
     board_gpio_read(BTN3, &btn_in[3]);
-    // + Interpretacion de inputs
-    if (now - last >= DEBOUNCE_MS){
-        for (int i = 0; i < 4; i++)
-            buttons[i] = (!buttons[i] && btn_in[i] == GPIO_HIGH);
-        last = now;
-    }
+    uint8_t pressed_mask = 0;
+    for (unsigned i = 0; i < SCREEN_BUTTON_COUNT; ++i)
+        if (btn_in[i] == GPIO_HIGH) pressed_mask |= (uint8_t)(1u << i);
+    xSemaphoreTake(button_mutex, portMAX_DELAY);
+    screen_buttons_sample(&button_events, pressed_mask, now);
+    xSemaphoreGive(button_mutex);
     // -------------------------------------------------
     // Escritura de outputs
     // -------------------------------------------------
@@ -603,38 +591,6 @@ void loop(void){
             }
             // Limpiar buffer
             memset(input, 0, sizeof(input));
-        }
-    }
-    // -------------------------------------------------
-    // Escritura de eventos
-    // -------------------------------------------------
-    for (int i = 0; i < 4; i++){
-        if (buttons[i]){
-            // Contruir objeto
-            char* btn_event  = "button_pressed";
-            JsonString btn_event_str = {.string = btn_event, .length = strlen(btn_event)};
-
-            char* btn_action = get_key_action(i);
-            JsonString btn_action_str = {.string = btn_action, .length = strlen(btn_action)};
-
-            JsonPair pairs[] = {
-                {.name = "event", .value = &btn_event_str, .size = sizeof(btn_event_str), .type = JSON_STRING},
-                {.name = "action", .value = &btn_action_str, .size = sizeof(btn_action_str), .type = JSON_STRING}
-            };
-            JsonObject object = {.pairs = pairs, .count = COUNT(pairs)};
-
-            // Serializar objeto
-            size_t written = 0;
-            if (write_object(&object, output, sizeof(output), &written, true) == JSON_SERIALIZE_OK){
-                output[written] = '\0';
-                // Enviar objeto
-                while (append(output, strlen(output)+1, ACCEPT_CRITERIA+1, &out) > 0)
-                    vTaskDelay(1); // incluir '\0'; ceder CPU mientras la cola esta llena
-            }
-            // Limpiar buffer
-            memset(output, 0, sizeof(output));
-            // Remover accion
-            buttons[i] = false;
         }
     }
 }

@@ -1,30 +1,10 @@
 #include "screen_lcd.h"
-#include "common/json.h"
+#include "screen_request.h"
 #include "common/protocol_wire.h"
 
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
-
-static int string_is(const JsonField *field, const char *text)
-{
-    return field->pair.jsonType == JSONString &&
-        field->pair.valueLength == strlen(text) &&
-        !memcmp(field->pair.value, text, strlen(text));
-}
-
-static int request_id(const JsonField *field, uint32_t *id)
-{
-    if (field->pair.jsonType != JSONNumber || !field->pair.valueLength) return 0;
-    uint32_t value = 0;
-    for (size_t i = 0; i < field->pair.valueLength; ++i) {
-        unsigned char c = (unsigned char)field->pair.value[i];
-        if (c < '0' || c > '9' || value > (UINT32_MAX - (c - '0')) / 10u) return 0;
-        value = value * 10u + c - '0';
-    }
-    *id = value;
-    return value != 0;
-}
 
 screen_lcd_result_t screen_lcd_process(const uint8_t *json, size_t length,
     screen_lcd_write_fn write, void *context,
@@ -33,22 +13,12 @@ screen_lcd_result_t screen_lcd_process(const uint8_t *json, size_t length,
     if (reply_length) *reply_length = 0;
     if (!json || !length || length > PROTOCOL_PAYLOAD_BYTES || !write ||
         !reply || !capacity || !reply_length) return SCREEN_LCD_ERROR;
-    const char *command;
-    size_t command_length;
-    JSONTypes_t type;
-    if (JSON_SearchConst((const char *)json, length, "command", 7,
-        &command, &command_length, &type) != JSONSuccess || type != JSONString ||
-        command_length != 3 || memcmp(command, "lcd", 3)) return SCREEN_LCD_UNHANDLED;
-
-    while (length && (json[length-1] == ' ' || json[length-1] == '\t' ||
-        json[length-1] == '\r' || json[length-1] == '\n')) --length;
     JsonField root[] = {{.name="id"}, {.name="type"}, {.name="command"}, {.name="data"}};
     JsonField data[] = {{.name="row"}, {.name="text"}};
     uint32_t id;
-    /* Sin un sobre valido no inventamos un identificador para responder. */
-    if (read_object((const char *)json, length, root, COUNT(root)) != JSON_PARSE_OK ||
-        !request_id(&root[0], &id) || !string_is(&root[1], "request") ||
-        !string_is(&root[2], "lcd")) return SCREEN_LCD_ERROR;
+    int parsed = screen_request_parse(json,length,"lcd",root,&id);
+    if (parsed == 0) return SCREEN_LCD_UNHANDLED;
+    if (parsed < 0) return SCREEN_LCD_ERROR;
 
     unsigned row = 0;
     int valid = root[3].pair.jsonType == JSONObject &&

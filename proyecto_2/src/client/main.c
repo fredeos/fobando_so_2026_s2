@@ -64,6 +64,11 @@
 } while (0)
 
 int main(int argc, char *argv[]){
+
+    if (argc >= 4) {
+        return tcp_client_run(argc, argv);
+    }
+
     if (argc < 2) {
         printf("No device provided: /dev/tty**** \n");
         return 1;

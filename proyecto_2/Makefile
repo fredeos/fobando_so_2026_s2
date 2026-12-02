@@ -333,10 +333,10 @@ screen-firmware-link-test:
 		-fsanitize=address,undefined -fno-omit-frame-pointer \
 		tests/esp_screen_firmware_link_test.c $(ESP_SRC)/main/serial/serial.c \
 		$(ESP_SRC)/main/adapters/screen_receiver.c $(ESP_SRC)/main/adapters/screen_transfer.c \
-		$(ESP_SRC)/main/adapters/screen_lcd.c \
+		$(ESP_SRC)/main/adapters/screen_lcd.c $(ESP_SRC)/main/adapters/screen_buttons.c \
 		kernel/esp_screen/protocol.c src/common/protocol/protocol_tx.c \
 		src/common/protocol/protocol_rx.c src/common/protocol/protocol_misc.c \
-		src/common/conversion.c src/driver/screen_driver.c \
+		src/common/conversion.c src/driver/screen_driver.c src/screen/screen.c \
 		src/common/json/json_parse.c src/common/json/json_parse_utils.c third_party/coreJSON/core_json.c \
 		-Wl,--wrap=open,--wrap=close,--wrap=ioctl -o "$(BUILD_DIR)/tests/esp-screen-firmware-link-test"
 	@for fragment in 1 2 7 32 64 256; do \
@@ -390,3 +390,15 @@ screen-lcd-test: screen-driver-library
 
 screen-lcd-demo: screen-library
 	$(CC) $(CFLAGS) tools/screen_lcd_demo.c $(SCREEN_LIB_OUT) -o "$(OUT_DIR)/screen-lcd-demo"
+
+.PHONY: screen-buttons-test screen-buttons-demo
+screen-buttons-test: screen-driver-library
+	@mkdir -p "$(BUILD_DIR)/tests"
+	$(CC) $(CFLAGS) -Werror -I$(ESP_SRC)/main/adapters \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/screen_buttons_test.c $(ESP_SRC)/main/adapters/screen_buttons.c \
+		$(SCREEN_DRIVER_OUT) -o "$(BUILD_DIR)/tests/screen-buttons-test"
+	"$(BUILD_DIR)/tests/screen-buttons-test"
+
+screen-buttons-demo: screen-library
+	$(CC) $(CFLAGS) tools/screen_buttons_demo.c $(SCREEN_LIB_OUT) -o "$(OUT_DIR)/screen-buttons-demo"
